@@ -1107,4 +1107,60 @@ describe('test contexts and ordinary helpers', () => {
     expect(byName(tests, 'dead writer').suspicions).not.toContain('opaque_call');
     expect(byName(tests, 'live writer').suspicions).toContain('opaque_call');
   });
+
+  it('credits only the callback an assertion runs, never its validator or a call receiver', () => {
+    const root = tempProject({
+      'src/check.ts': [
+        'export function explode(): void { throw new Error("x"); }',
+        'export function predicate(error: unknown): boolean { return error instanceof Error; }',
+        'export function receiver(): void {}',
+        '',
+      ].join('\n'),
+      'test/run.test.ts': `
+        import { test } from 'node:test';
+        import assert from 'node:assert/strict';
+        import { explode, predicate, receiver } from '../src/check';
+        test('validator only', () => { assert.doesNotThrow(() => {}, predicate); });
+        test('throws with validator', () => { assert.throws(explode, predicate); });
+        test('call receiver', () => { assert.throws.call(receiver, explode); });
+        test('apply list', () => { assert.throws.apply(null, [explode, predicate]); });
+      `,
+    });
+    const { tests } = inventory(root, node.recognition);
+
+    expect(byName(tests, 'validator only').calledSymbols).toEqual([]);
+    for (const name of ['throws with validator', 'call receiver', 'apply list']) {
+      const found = byName(tests, name);
+      expect(found.calledSymbols, name).toEqual(['src/check.ts#explode']);
+      expect(
+        found.targetCalls.some((call) => call.asserted),
+        name,
+      ).toBe(true);
+    }
+  });
+
+  it('takes a project member handed to a helper that calls it for a project value', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'src/dflt.ts': 'export default function run(n: number) { return n + 1; }\n',
+      'test/member.test.ts': `
+        import { expect, test } from 'vitest';
+        import * as project from '../src/svc';
+        import * as mod from '../src/dflt';
+        const local = { fn: (n: number) => n + 1 };
+        function check(f) { expect(f(1)).toBe(2); }
+        function look(o) { expect(o.price(1)).toBe(2); }
+        test('namespace member', () => { look(project.svc); });
+        test('element member', () => { look(project['svc']); });
+        test('cast member', () => { check(project.value as (n: number) => number); });
+        test('default member', () => { check(mod.default); });
+        test('local member', () => { check(local.fn); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of ['namespace member', 'element member', 'cast member', 'default member'])
+      expect(byName(tests, name).suspicions, name).toContain('opaque_call');
+    expect(byName(tests, 'local member').suspicions).not.toContain('opaque_call');
+  });
 });

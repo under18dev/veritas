@@ -2933,6 +2933,28 @@ function runsFunction(fn: ts.Node, assertion: ts.CallExpression, executed: Set<t
   return false;
 }
 
+/**
+ * The argument an assertion that runs a function actually runs, at the position its invocation form gives: the
+ * subject of `expect(fn).toThrow()`, the first argument of `assert.throws(fn, validator)`, the second of
+ * `assert.throws.call(thisArg, fn)`, the first element of `assert.throws.apply(thisArg, [fn])`. A validator or
+ * predicate (run only when the function throws), a `this` argument or anything else is not. Undefined when the
+ * assertion runs nothing or the position cannot be read.
+ */
+function runCallbackArgument(assertion: ts.CallExpression): ts.Expression | undefined {
+  if (!runsCallback(assertion)) return undefined;
+
+  if (isExpectCall(assertion)) return assertion.arguments[0];
+  const resolved = nodeAssertCall(assertion);
+
+  if (resolved === undefined || resolved.via === 'direct') return assertion.arguments[0];
+
+  if (resolved.via === 'call') return assertion.arguments[1];
+  const list = assertion.arguments[1] && constArrayLiteral(assertion.arguments[1]);
+  const first = list && ts.isArrayLiteralExpression(list) ? list.elements[0] : undefined;
+
+  return first && !ts.isSpreadElement(first) && !ts.isOmittedExpression(first) ? first : undefined;
+}
+
 /** Matchers that call the predicate they are given with the value under test. */
 const PREDICATE_MATCHERS = new Set(['satisfy', 'satisfies', 'toSatisfy', 'toSatisfyAll', 'toSatisfyAny']);
 
@@ -3823,10 +3845,14 @@ function callInfo(node: Invocation, ctx: Ctx): CallInfo {
     };
   // `assert.throws(explode)`, `expect(explode).toThrow()`: an assertion that runs the project function it is given
   // calls it and checks how it behaves, as `() => explode()` would. Other matchers only compare it as a value.
+  const runArgument =
+    ts.isCallExpression(node) && (isExpectCall(node) || isAssertCall(node))
+      ? runCallbackArgument(node)
+      : undefined;
   const run =
-    ts.isCallExpression(node) && (isExpectCall(node) || isAssertCall(node)) && runsCallback(node)
-      ? node.arguments.flatMap((argument) => {
-          const value = skipParens(argument);
+    runArgument !== undefined
+      ? [runArgument].flatMap((argument) => {
+          const value = skipValueWrappers(argument);
 
           if (!ts.isIdentifier(value) && !ts.isPropertyAccessExpression(value)) return [];
 
@@ -11504,20 +11530,37 @@ function projectValueCalledThroughParameter(node: Invocation, body: ts.Node, ctx
   const { checker } = ctx;
   const fromProject = (declaration: ts.Declaration) =>
     ctx.projectSet.has(path.resolve(declaration.getSourceFile().fileName));
-  const projectValue = (argument: ts.Expression): boolean => {
-    const value = skipValueWrappers(argument);
-    const name = ts.isNewExpression(value) ? skipParens(value.expression) : value;
-
-    if (!ts.isIdentifier(name)) return false;
-    let symbol = checker.getSymbolAtLocation(name);
+  const declaredInProject = (node: ts.Node): boolean | undefined => {
+    let symbol = checker.getSymbolAtLocation(node);
 
     try {
       if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
     } catch {
-      return false;
+      return undefined;
     }
+    const declarations = symbol?.declarations ?? [];
 
-    return (symbol?.declarations ?? []).some(fromProject);
+    return declarations.length === 0 ? undefined : declarations.some(fromProject);
+  };
+  /** A project value: an import of project code, a member of one (`project.svc`, `mod.default`, `mod['svc']`), or an
+   * instance of a project class made there. A member that does not resolve counts when its root is a project import. */
+  const projectValue = (argument: ts.Expression): boolean => {
+    const value = skipValueWrappers(argument);
+    const name = ts.isNewExpression(value) ? skipValueWrappers(value.expression) : value;
+
+    if (ts.isIdentifier(name)) return declaredInProject(name) === true;
+
+    if (!ts.isPropertyAccessExpression(name) && !ts.isElementAccessExpression(name)) return false;
+    const member = ts.isPropertyAccessExpression(name) ? name.name : name.argumentExpression;
+    const known = declaredInProject(member);
+
+    if (known !== undefined) return known;
+    let root: ts.Expression = name;
+
+    while (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root))
+      root = skipValueWrappers(root.expression);
+
+    return ts.isIdentifier(root) && declaredInProject(root) === true;
   };
 
   return node.arguments.some((argument, index) => {
@@ -11541,9 +11584,9 @@ function projectValueCalledThroughParameter(node: Invocation, body: ts.Node, ctx
         ((ts.isCallExpression(child) || ts.isNewExpression(child)) &&
           (isParameter(child.expression) ||
             // An assertion only reads what it is given, unless it runs it (`expect(f).toThrow()`, `assert.throws(f)`).
-            ((!(ts.isCallExpression(child) && (isExpectCall(child) || isAssertCall(child))) ||
-              (ts.isCallExpression(child) && runsCallback(child))) &&
-              (child.arguments ?? []).some((each) => isParameter(each))))) ||
+            (ts.isCallExpression(child) && (isExpectCall(child) || isAssertCall(child))
+              ? isParameter(runCallbackArgument(child))
+              : (child.arguments ?? []).some((each) => isParameter(each))))) ||
         (ts.isTaggedTemplateExpression(child) && isParameter(child.tag)),
     );
   });
