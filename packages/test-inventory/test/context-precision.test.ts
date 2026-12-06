@@ -1263,4 +1263,80 @@ describe('test contexts and ordinary helpers', () => {
       ).toBe(true);
     }
   });
+
+  it('follows what a local factory returns, and keeps primitive and package call results plain', () => {
+    const root = tempProject({
+      'src/svc.ts': `${SERVICE}export function make() { return { price: (n: number) => n + 1 }; }\n`,
+      'test/factory.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc, make } from '../src/svc';
+        function getService() { return svc; }
+        const arrowService = () => svc;
+        function getPlain() { return { n: 1 }; }
+        function check(o) { expect(o.price(1)).toBe(2); }
+        test('local factory', () => { check(getService()); });
+        test('arrow factory', () => { check(arrowService()); });
+        test('project factory', () => { check(make()); });
+        test('plain factory', () => { check(getPlain()); });
+        test('package result', () => { check(Object.create(null)); });
+        test('primitive result', () => { check(svc.price(1)); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of ['local factory', 'arrow factory', 'project factory'])
+      expect(byName(tests, name).suspicions, name).toContain('opaque_call');
+    for (const name of ['plain factory', 'package result', 'primitive result'])
+      expect(byName(tests, name).suspicions, name).not.toContain('opaque_call');
+  });
+
+  it('maps arguments after a spread to every parameter they may land on', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/spread.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        function check(a, b) { expect(a).toBe(1); expect(b.price(1)).toBe(2); }
+        function first(a, b) { expect(a.price(1)).toBe(2); expect(b).toBe(1); }
+        const none: number[] = [];
+        const pair = [1] as const;
+        test('unknown spread', () => { check(svc, ...none); });
+        test('unknown spread before', () => { first(...none, svc); });
+        test('known spread', () => { first(...pair, svc); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    expect(byName(tests, 'unknown spread before').suspicions).toContain('opaque_call');
+    // \`pair\` holds one value: \`svc\` lands on \`b\`, which is only compared.
+    expect(byName(tests, 'known spread').suspicions).not.toContain('opaque_call');
+    // \`svc\` lands on \`a\`, which is only compared.
+    expect(byName(tests, 'unknown spread').suspicions).not.toContain('opaque_call');
+  });
+
+  it('takes a parameter handed to a predicate matcher as run, and a data member read as plain', () => {
+    const root = tempProject({
+      'src/svc.ts': `${SERVICE}export const cfg = { limit: 3 };\nexport const lazy = { get limit() { return 3; } };\n`,
+      'test/matchers.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc, value, cfg, lazy } from '../src/svc';
+        function satisfies(f) { expect(2).toSatisfy(f); }
+        function compares(f) { expect(2).toEqual(f); }
+        function readCfg(c) { expect(c.limit).toBe(3); }
+        function len(xs) { expect(xs.length).toBe(1); }
+        test('predicate matcher', () => { satisfies(value); });
+        test('compare matcher', () => { compares(value); });
+        test('data member', () => { readCfg(cfg); });
+        test('getter member', () => { readCfg(lazy); });
+        test('array of call results', () => { len([svc.price(1)]); });
+        test('array of project values', () => { len([svc]); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of ['predicate matcher', 'getter member'])
+      expect(byName(tests, name).suspicions, name).toContain('opaque_call');
+    for (const name of ['compare matcher', 'data member', 'array of call results', 'array of project values'])
+      expect(byName(tests, name).suspicions, name).not.toContain('opaque_call');
+  });
 });
