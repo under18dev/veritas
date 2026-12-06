@@ -1418,4 +1418,62 @@ describe('test contexts and ordinary helpers', () => {
       expect(byName(tests, name).suspicions, name).toContain('opaque_call');
     }
   });
+
+  it('takes a builtin instance as project code when its constructor is handed any', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/construct.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        const k = 'svc';
+        function check(o) { expect(o.get('svc')).toBeDefined(); }
+        test('map of project values', () => { check(new Map([[k, svc]])); });
+        test('set of project values', () => { check(new Set([svc])); });
+        test('promise of a project value', () => { check(new Promise((r) => r(svc))); });
+        test('map of plain values', () => { check(new Map([['a', 1]])); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of ['map of project values', 'set of project values', 'promise of a project value'])
+      expect(byName(tests, name).suspicions, name).toContain('opaque_call');
+    expect(byName(tests, 'map of plain values').suspicions).not.toContain('opaque_call');
+  });
+
+  it('scans an unused closure when a direct eval or with may call it', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/eval.test.ts': `
+        import { test } from 'node:test';
+        import { sink } from 'some-package';
+        import { value } from '../src/svc';
+        test('eval closure', (t) => { const kept = () => sink(t); eval('kept()'); value(1); });
+      `,
+    });
+    const { tests } = inventory(root, node.recognition);
+
+    expect(byName(tests, 'eval closure').suspicions).toContain('opaque_call');
+  });
+
+  it('takes primitive enum members handed to a helper as plain values', () => {
+    const root = tempProject({
+      'src/alg.ts':
+        "export enum Alg { RS256 = 'RS256' }\nexport enum Level { High = 2 }\nexport const svc = { price: (n: number) => n + 1 };\n",
+      'test/enum.test.ts': `
+        import { expect, test } from 'vitest';
+        import { Alg, Level, svc } from '../src/alg';
+        function sign(options) { expect(JSON.stringify(options)).toBeDefined(); }
+        test('string enum member', () => { sign({ alg: Alg.RS256 }); });
+        test('number enum member', () => { sign([Level.High]); });
+        test('project object', () => { sign({ svc }); });
+        function make(hash: string) { return Object.assign({}, { hash, n: 1 }); }
+        test('factory over a primitive parameter', () => { sign(make('x')); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of ['string enum member', 'number enum member', 'factory over a primitive parameter'])
+      expect(byName(tests, name).suspicions, name).not.toContain('opaque_call');
+    expect(byName(tests, 'project object').suspicions).toContain('opaque_call');
+  });
 });

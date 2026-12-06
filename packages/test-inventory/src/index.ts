@@ -11200,8 +11200,15 @@ function contextUseUnfollowed(
   const all = descendants(body);
   // Nor what a closure bound to a `const` that is never named again holds (`const unused = () => sink(t)`): it is never
   // called and goes nowhere. A closure written inline anywhere, or whose name is used in any way, counts.
+  // A direct `eval` or a `with` may name any of them.
+  const dynamicScope = all.some(
+    (node) =>
+      ts.isWithStatement(node) ||
+      (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'eval'),
+  );
   const unusedClosures = all.flatMap((node) => {
     if (
+      dynamicScope ||
       !ts.isVariableDeclaration(node) ||
       !ts.isIdentifier(node.name) ||
       !node.initializer ||
@@ -11885,6 +11892,9 @@ function knownLength(expression: ts.Expression, checker: ts.TypeChecker): number
 function mayBeProjectValue(expression: ts.Expression, ctx: Ctx, seen: Set<ts.Node>): boolean {
   const value = skipValueWrappers(expression);
 
+  // A primitive-typed value (`AlgorithmTypes.RS256` of a string enum, `svc.price(1)`) runs no project code.
+  if (primitiveType(ctx.checker.getTypeAtLocation(value))) return false;
+
   if (
     ts.isLiteralExpression(value) ||
     ts.isNoSubstitutionTemplateLiteral(value) ||
@@ -11926,7 +11936,14 @@ function mayBeProjectValue(expression: ts.Expression, ctx: Ctx, seen: Set<ts.Nod
             : namesProjectValue(property, ctx, seen),
     );
 
-  if (ts.isNewExpression(value)) return mayBeProjectValue(value.expression, ctx, seen);
+  // `new App()` is project code when the class is; `new Map([['k', svc]])` when anything it is handed is.
+  if (ts.isNewExpression(value))
+    return (
+      mayBeProjectValue(value.expression, ctx, seen) ||
+      (value.arguments ?? []).some((argument) =>
+        mayBeProjectValue(ts.isSpreadElement(argument) ? argument.expression : argument, ctx, seen),
+      )
+    );
 
   if (ts.isPropertyAccessExpression(value) || ts.isElementAccessExpression(value))
     return mayBeProjectValue(value.expression, ctx, seen);
@@ -12076,6 +12093,9 @@ function runnerSuppliedParameter(declaration: ts.ParameterDeclaration, checker: 
 function identifierMayBeProject(identifier: ts.Identifier, ctx: Ctx, seen: Set<ts.Node>): boolean {
   const { checker } = ctx;
   const parent = identifier.parent;
+
+  // A primitive-typed name (`hash: string`, a string enum) runs no project code.
+  if (primitiveType(checker.getTypeAtLocation(identifier))) return false;
   let symbol =
     ts.isShorthandPropertyAssignment(parent) && parent.name === identifier
       ? checker.getShorthandAssignmentValueSymbol(parent)
