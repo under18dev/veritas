@@ -1175,7 +1175,7 @@ describe('test contexts and ordinary helpers', () => {
         function check(o) { expect(o.price(1)).toBe(2); }
         function stores(o) { const box = [o]; expect(box.length).toBe(1); }
         function hands(o) { expect(String(o)).toBe('x'); }
-        function reads(o) { expect(o).toBeDefined(); expect(typeof o).toBe('object'); expect(\`\${o}\`).toBe('x'); }
+        function reads(o) { expect(o).toBeDefined(); expect(typeof o).toBe('object'); }
         const service = svc;
         let literal = 3;
         const object = { n: 1 };
@@ -1338,5 +1338,84 @@ describe('test contexts and ordinary helpers', () => {
       expect(byName(tests, name).suspicions, name).toContain('opaque_call');
     for (const name of ['compare matcher', 'data member', 'array of call results', 'array of project values'])
       expect(byName(tests, name).suspicions, name).not.toContain('opaque_call');
+  });
+
+  it('takes a builtin call result as project code when it is handed any', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/forward.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        const svcs = [svc];
+        function check(o) { expect(o.price(1)).toBe(2); }
+        function first(xs) { expect(xs[0].price(1)).toBe(2); }
+        test('Object.assign', () => { check(Object.assign({}, svc)); });
+        test('object spread', () => { check({ ...svc }); });
+        test('Array.from', () => { first(Array.from(svcs)); });
+        test('receiver map', () => { first([svc].map((each) => each)); });
+        test('builtin of plain values', () => { check(Object.assign({}, { n: 1 })); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of ['Object.assign', 'object spread', 'Array.from', 'receiver map'])
+      expect(byName(tests, name).suspicions, name).toContain('opaque_call');
+    expect(byName(tests, 'builtin of plain values').suspicions).not.toContain('opaque_call');
+  });
+
+  it('takes a coercing operator on an object parameter as a possible call, and a plain comparison as a read', () => {
+    const root = tempProject({
+      'src/svc.ts': `${SERVICE}export const cfg = { limit: 3 };\n`,
+      'test/coerce.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc, cfg } from '../src/svc';
+        function adds(o) { expect(o + 1).toBe(2); }
+        function relates(o) { expect(o < 2).toBe(true); }
+        function templates(o) { expect(\`\${o}\`).toBe('x'); }
+        function negates(o) { expect(-o).toBe(-1); }
+        function loose(o) { expect(o == 1).toBe(false); }
+        function strict(o) { expect(o === svc).toBe(true); expect(o == null).toBe(false); expect(!o).toBe(false); }
+        function instance(o) { expect(o instanceof Object).toBe(true); }
+        function member(c) { expect(c.limit + 1).toBe(4); expect(\`\${c.limit}\`).toBe('3'); }
+        test('addition', () => { adds(svc); });
+        test('relation', () => { relates(svc); });
+        test('template', () => { templates(svc); });
+        test('negation', () => { negates(svc); });
+        test('loose equality', () => { loose(svc); });
+        test('strict comparisons', () => { strict(svc); });
+        test('instanceof', () => { instance(svc); });
+        test('primitive member', () => { member(cfg); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of ['addition', 'relation', 'template', 'negation', 'loose equality'])
+      expect(byName(tests, name).suspicions, name).toContain('opaque_call');
+    for (const name of ['strict comparisons', 'instanceof', 'primitive member'])
+      expect(byName(tests, name).suspicions, name).not.toContain('opaque_call');
+  });
+
+  it('ignores a context used only in a closure bound to a name never used', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/unused.test.ts': `
+        import { test } from 'node:test';
+        import { sink } from 'some-package';
+        import { value } from '../src/svc';
+        test('unused closure', (t) => { const unused = () => sink(t); value(1); });
+        test('used closure', (t) => { const used = () => sink(t); used(); value(1); });
+        test('referenced closure', (t) => { const kept = () => sink(t); const again = kept; value(1); });
+        test('inline closure', (t) => { [1].forEach(() => sink(t)); value(1); });
+      `,
+    });
+    const { tests } = inventory(root, node.recognition);
+    const unused = byName(tests, 'unused closure');
+
+    expect(unused.suspicions).toContain('no_assertion');
+    expect(unused.suspicions).not.toContain('opaque_call');
+    for (const name of ['used closure', 'referenced closure', 'inline closure']) {
+      expect(byName(tests, name).suspicions, name).not.toContain('no_assertion');
+      expect(byName(tests, name).suspicions, name).toContain('opaque_call');
+    }
   });
 });

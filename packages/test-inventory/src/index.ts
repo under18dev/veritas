@@ -11193,11 +11193,42 @@ function contextUseUnfollowed(
   if (!bind(parameter.name, 0)) return true;
   // Not what subtests known not to run hold (`t.test(name, { skip: true }, fn)`); those whose options cannot be read count.
   const notRun = skippedSubtestBodies(body, checker).definite;
-  const nodes = [body, ...descendants(body)].filter((node) => !notRun.some((fn) => contains(fn, node)));
   const resolve = (node: ts.Identifier) =>
     ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
       ? checker.getShorthandAssignmentValueSymbol(node.parent)
       : checker.getSymbolAtLocation(node);
+  const all = descendants(body);
+  // Nor what a closure bound to a `const` that is never named again holds (`const unused = () => sink(t)`): it is never
+  // called and goes nowhere. A closure written inline anywhere, or whose name is used in any way, counts.
+  const unusedClosures = all.flatMap((node) => {
+    if (
+      !ts.isVariableDeclaration(node) ||
+      !ts.isIdentifier(node.name) ||
+      !node.initializer ||
+      (ts.getCombinedNodeFlags(node) & ts.NodeFlags.Const) === 0
+    )
+      return [];
+    const closure = skipValueWrappers(node.initializer);
+
+    if (!ts.isArrowFunction(closure) && !ts.isFunctionExpression(closure)) return [];
+    const name = node.name;
+    const symbol = checker.getSymbolAtLocation(name);
+    const named =
+      symbol === undefined ||
+      all.some(
+        (each) =>
+          ts.isIdentifier(each) &&
+          each !== name &&
+          each.text === name.text &&
+          !contains(closure, each) &&
+          resolve(each) === symbol,
+      );
+
+    return named ? [] : [closure];
+  });
+  const nodes = [body, ...all].filter(
+    (node) => !notRun.some((fn) => contains(fn, node)) && !unusedClosures.some((fn) => contains(fn, node)),
+  );
 
   // `const c = t`, `const c = t as Ctx`, `const { assert } = t`: aliases, followed in turn.
   // Each declaration is taken once (a destructuring pattern too), so the loop ends when no new alias is found.
@@ -11609,8 +11640,9 @@ function matcherCall(call: ts.CallExpression): boolean {
 }
 
 /**
- * Whether one use of a helper's parameter only reads it as a plain value: compared, tested, turned into a number or a
- * string (`===`, `typeof`, `!`, arithmetic, a template), or handed to an assertion that reads it without running it
+ * Whether one use of a helper's parameter only reads it as a plain value: compared or tested without coercion (`===`,
+ * `== null`, `typeof`, `!`, the left of `instanceof`), coerced when it is a primitive (arithmetic, `<`, a template), or
+ * handed to an assertion that reads it without running it
  * (`expect(o).toBe(x)`, `expect(x).toEqual(o)`, `assert.equal(o, x)`). A value that flows on through `a || b` or
  * `c ? a : b` is judged where it goes. Anything else may run code of it: a call or `new` of it or a member of it, a
  * member read (a getter), destructuring, aliasing, storing, returning, spreading, iterating or awaiting it, and handing
@@ -11621,6 +11653,7 @@ function plainParameterUse(reference: ts.Identifier, given: ts.Type, checker: ts
   let current: ts.Node = reference;
   // The type of what `current` holds, as the call hands it: a member read is a plain read of a data property of it.
   let type: ts.Type | undefined = given;
+  const primitive = () => type !== undefined && primitiveType(type);
 
   for (;;) {
     const parent: ts.Node | undefined = current.parent;
@@ -11668,15 +11701,33 @@ function plainParameterUse(reference: ts.Identifier, given: ts.Type, checker: ts
         continue;
       }
 
-      // Written (`o = …`, `o += 1`) rather than read, or read by a plain operator.
+      // Written (`o = …`) rather than read.
+      if (parent.left === current && operator === ts.SyntaxKind.EqualsToken) return true;
+      // Compared without coercion: `===`, `!==`, `== null`, and the left of `instanceof` (the right's
+      // `Symbol.hasInstance` may run code).
+      const other = parent.left === current ? parent.right : parent.left;
+      const nullish =
+        other.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(other) && other.text === 'undefined');
+
       if (
-        parent.left === current &&
-        operator >= ts.SyntaxKind.FirstAssignment &&
-        operator <= ts.SyntaxKind.LastAssignment
+        operator === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+        operator === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+        ((operator === ts.SyntaxKind.EqualsEqualsToken ||
+          operator === ts.SyntaxKind.ExclamationEqualsToken) &&
+          nullish) ||
+        (operator === ts.SyntaxKind.InstanceOfKeyword && parent.left === current)
       )
         return true;
 
-      return PLAIN_OPERATORS.has(operator);
+      // Any other operator, compound assignments too, turns an object into a primitive through its `valueOf`,
+      // `toString` or `Symbol.toPrimitive`, which may be project code: plain only on a primitive.
+      return (
+        primitive() &&
+        (PLAIN_OPERATORS.has(operator) ||
+          (parent.left === current &&
+            operator >= ts.SyntaxKind.FirstCompoundAssignment &&
+            operator <= ts.SyntaxKind.LastCompoundAssignment))
+      );
     }
 
     if (ts.isConditionalExpression(parent)) {
@@ -11685,16 +11736,19 @@ function plainParameterUse(reference: ts.Identifier, given: ts.Type, checker: ts
       continue;
     }
 
+    // `!o`, `typeof o`, `void o` and a bare `o;` read nothing of it; `+o`, `-o`, `~o`, `o++` coerce it.
     if (
-      ts.isPrefixUnaryExpression(parent) ||
-      ts.isPostfixUnaryExpression(parent) ||
+      (ts.isPrefixUnaryExpression(parent) && parent.operator === ts.SyntaxKind.ExclamationToken) ||
       ts.isTypeOfExpression(parent) ||
       ts.isVoidExpression(parent) ||
       ts.isExpressionStatement(parent)
     )
       return true;
 
-    if (ts.isTemplateSpan(parent)) return !ts.isTaggedTemplateExpression(parent.parent.parent);
+    if (ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent)) return primitive();
+
+    // A substitution of a template turns it into a string; a tag gets it as it is.
+    if (ts.isTemplateSpan(parent)) return !ts.isTaggedTemplateExpression(parent.parent.parent) && primitive();
 
     if (
       (ts.isIfStatement(parent) || ts.isWhileStatement(parent) || ts.isDoStatement(parent)) &&
@@ -11918,7 +11972,8 @@ function primitiveType(type: ts.Type): boolean {
 
 /**
  * Whether what a call returns may be project code. A primitive result is not. Otherwise it depends on what is called:
- * a project function may return project code; a package or builtin function does not; a local function returns what
+ * a project function may return project code; a package or builtin function may only when it is handed any, as an
+ * argument or the receiver (`Object.assign({}, svc)`, `[svc].map(…)`, `Array.from(svcs)`); a local function returns what
  * its return statements give, and may when one of them may or cannot be read. Anything else may.
  */
 function callResultMayBeProject(
@@ -11930,6 +11985,15 @@ function callResultMayBeProject(
 
   if (primitiveType(checker.getTypeAtLocation(call))) return false;
   const callee = skipValueWrappers(ts.isCallExpression(call) ? call.expression : call.tag);
+  const handed = ts.isCallExpression(call)
+    ? call.arguments.map((argument) => (ts.isSpreadElement(argument) ? argument.expression : argument))
+    : ts.isTemplateExpression(call.template)
+      ? call.template.templateSpans.map((span) => span.expression)
+      : [];
+  const forwardsProject = () =>
+    handed.some((argument) => mayBeProjectValue(argument, ctx, seen)) ||
+    ((ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee)) &&
+      mayBeProjectValue(callee.expression, ctx, seen));
   const named = ts.isPropertyAccessExpression(callee)
     ? callee.name
     : ts.isElementAccessExpression(callee)
@@ -11955,7 +12019,7 @@ function callResultMayBeProject(
 
     if (ctx.projectSet.has(fileName)) return true;
 
-    if (file.isDeclarationFile || fileName.split(path.sep).includes('node_modules')) return false;
+    if (file.isDeclarationFile || fileName.split(path.sep).includes('node_modules')) return forwardsProject();
     const fn =
       ts.isVariableDeclaration(declaration) || ts.isPropertyAssignment(declaration)
         ? declaration.initializer && skipValueWrappers(declaration.initializer)
