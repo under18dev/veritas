@@ -1163,4 +1163,104 @@ describe('test contexts and ordinary helpers', () => {
       expect(byName(tests, name).suspicions, name).toContain('opaque_call');
     expect(byName(tests, 'local member').suspicions).not.toContain('opaque_call');
   });
+
+  it('takes any helper use of a project value but a plain read for a possible call of it', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/uses.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        const arrow = (o) => o.price(1);
+        function destructured({ price }) { expect(price(1)).toBe(2); }
+        function check(o) { expect(o.price(1)).toBe(2); }
+        function stores(o) { const box = [o]; expect(box.length).toBe(1); }
+        function hands(o) { expect(String(o)).toBe('x'); }
+        function reads(o) { expect(o).toBeDefined(); expect(typeof o).toBe('object'); expect(\`\${o}\`).toBe('x'); }
+        const service = svc;
+        let literal = 3;
+        const object = { n: 1 };
+        test('expression body', () => { expect(arrow(svc)).toBe(2); });
+        test('const alias', () => { check(service); });
+        test('destructured parameter', () => { destructured(svc); });
+        test('stored', () => { stores(svc); });
+        test('handed to another call', () => { hands(svc); });
+        test('plain reads', () => { reads(svc); });
+        test('literal let', () => { check(literal); });
+        test('local literal object', () => { check(object); });
+        test('builtin instance', () => { check(new Map()); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of [
+      'expression body',
+      'const alias',
+      'destructured parameter',
+      'stored',
+      'handed to another call',
+    ])
+      expect(byName(tests, name).suspicions, name).toContain('opaque_call');
+    for (const name of ['plain reads', 'literal let', 'local literal object', 'builtin instance'])
+      expect(byName(tests, name).suspicions, name).not.toContain('opaque_call');
+  });
+
+  it('leaves an assertion with a project validator inconclusive without crediting the validator', () => {
+    const root = tempProject({
+      'src/check.ts': [
+        'export function explode(): void { throw new Error("x"); }',
+        'export function predicate(error: unknown): boolean { return error instanceof Error; }',
+        '',
+      ].join('\n'),
+      'test/validate.test.ts': `
+        import { test } from 'node:test';
+        import assert from 'node:assert/strict';
+        import { predicate } from '../src/check';
+        test('throws validated', () => { assert.throws(() => { throw new Error('x'); }, predicate); });
+        test('rejects validated', async () => { await assert.rejects(async () => { throw new Error('x'); }, predicate); });
+        test('regex validated', () => { assert.throws(() => { throw new Error('x'); }, /x/); });
+        test('error class validated', () => { assert.throws(() => { throw new Error('x'); }, Error); });
+      `,
+    });
+    const { tests } = inventory(root, node.recognition);
+
+    for (const name of ['throws validated', 'rejects validated']) {
+      const found = byName(tests, name);
+      expect(found.suspicions, name).toContain('opaque_call');
+      expect(found.calledSymbols, name).toEqual([]);
+    }
+    for (const name of ['regex validated', 'error class validated'])
+      expect(byName(tests, name).suspicions, name).not.toContain('opaque_call');
+  });
+
+  it('credits a running assertion of a member named in brackets as the dot form', () => {
+    const api = 'export const api = { explode(): void { throw new Error("x"); } };\n';
+    const nodeRoot = tempProject({
+      'src/api.ts': api,
+      'test/bracket.test.ts': `
+        import { test } from 'node:test';
+        import assert from 'node:assert/strict';
+        import { api } from '../src/api';
+        test('assert bracket', () => { assert.throws(api['explode']); });
+      `,
+    });
+    const vitestRoot = tempProject({
+      'src/api.ts': api,
+      'test/bracket.test.ts': `
+        import { expect, test } from 'vitest';
+        import { api } from '../src/api';
+        test('expect bracket', () => { expect(api['explode']).toThrow(); });
+      `,
+    });
+
+    for (const [name, found] of [
+      ['assert bracket', byName(inventory(nodeRoot, node.recognition).tests, 'assert bracket')],
+      ['expect bracket', byName(inventory(vitestRoot, vitest.recognition).tests, 'expect bracket')],
+    ] as const) {
+      expect(found.suspicions, name).not.toContain('target_not_called');
+      expect(
+        found.targetCalls.some((call) => call.asserted),
+        name,
+      ).toBe(true);
+    }
+  });
 });

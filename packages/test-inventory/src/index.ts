@@ -2955,6 +2955,29 @@ function runCallbackArgument(assertion: ts.CallExpression): ts.Expression | unde
   return first && !ts.isSpreadElement(first) && !ts.isOmittedExpression(first) ? first : undefined;
 }
 
+/**
+ * The validator of a node:assert call that runs a function (`assert.throws(fn, validate)`, `assert.rejects(fn,
+ * validate)`), at the position its invocation form gives. node:assert calls a validator function with what was thrown,
+ * and the assertion passes or fails on what it returns. Undefined when there is none or the position cannot be read.
+ */
+function assertValidatorArgument(assertion: ts.CallExpression): ts.Expression | undefined {
+  const resolved = nodeAssertCall(assertion);
+
+  if (resolved === undefined || !RUNNING_ASSERTIONS.has(resolved.name)) return undefined;
+
+  if (resolved.via === 'direct') return assertion.arguments[1];
+
+  if (resolved.via === 'call') return assertion.arguments[2];
+  const list = assertion.arguments[1] && constArrayLiteral(assertion.arguments[1]);
+  const second = list && ts.isArrayLiteralExpression(list) ? list.elements[1] : undefined;
+
+  return second && !ts.isOmittedExpression(second)
+    ? ts.isSpreadElement(second)
+      ? second.expression
+      : second
+    : undefined;
+}
+
 /** Matchers that call the predicate they are given with the value under test. */
 const PREDICATE_MATCHERS = new Set(['satisfy', 'satisfies', 'toSatisfy', 'toSatisfyAll', 'toSatisfyAny']);
 
@@ -3853,15 +3876,36 @@ function callInfo(node: Invocation, ctx: Ctx): CallInfo {
     runArgument !== undefined
       ? [runArgument].flatMap((argument) => {
           const value = skipValueWrappers(argument);
+          // `api['explode']` with a literal key names the member as `api.explode` does.
+          const key =
+            ts.isElementAccessExpression(value) &&
+            (ts.isStringLiteralLike(value.argumentExpression) ||
+              ts.isNumericLiteral(value.argumentExpression))
+              ? value.argumentExpression
+              : undefined;
 
-          if (!ts.isIdentifier(value) && !ts.isPropertyAccessExpression(value)) return [];
+          if (!ts.isIdentifier(value) && !ts.isPropertyAccessExpression(value) && key === undefined)
+            return [];
 
           if (ctx.checker.getTypeAtLocation(value).getCallSignatures().length === 0) return [];
-          const id = projectSymbolId(aliasTarget(value, ctx.checker), ctx.checker, ctx.projectSet, ctx.root);
+          const symbol =
+            key !== undefined ? ctx.checker.getSymbolAtLocation(key) : aliasTarget(value, ctx.checker);
+          const id = projectSymbolId(symbol, ctx.checker, ctx.projectSet, ctx.root);
 
           return id && !known.has(id) ? [id] : [];
         })
       : [];
+  // `assert.throws(fn, validate)` with a project validator: node:assert runs it, and the test passes or fails on what it
+  // returns. That call is not resolved here, and what it checks is unknown, not absent.
+  const validator =
+    ts.isCallExpression(node) && isAssertCall(node) ? assertValidatorArgument(node) : undefined;
+
+  if (
+    validator !== undefined &&
+    !builtinValue(validator, ctx.checker) &&
+    mayBeProjectValue(validator, ctx, new Set())
+  )
+    info = { ...info, opaque: true };
 
   if (run.length > 0)
     info = {
@@ -11518,77 +11562,388 @@ function builtinValue(argument: ts.Expression, checker: ts.TypeChecker): boolean
   return !(type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) && primitiveType(type);
 }
 
+/** Operators that only read their operands as primitives: comparisons, arithmetic and bitwise operators. */
+const PLAIN_OPERATORS = new Set<ts.SyntaxKind>([
+  ts.SyntaxKind.LessThanToken,
+  ts.SyntaxKind.GreaterThanToken,
+  ts.SyntaxKind.LessThanEqualsToken,
+  ts.SyntaxKind.GreaterThanEqualsToken,
+  ts.SyntaxKind.EqualsEqualsToken,
+  ts.SyntaxKind.ExclamationEqualsToken,
+  ts.SyntaxKind.EqualsEqualsEqualsToken,
+  ts.SyntaxKind.ExclamationEqualsEqualsToken,
+  ts.SyntaxKind.PlusToken,
+  ts.SyntaxKind.MinusToken,
+  ts.SyntaxKind.AsteriskToken,
+  ts.SyntaxKind.SlashToken,
+  ts.SyntaxKind.PercentToken,
+  ts.SyntaxKind.AsteriskAsteriskToken,
+  ts.SyntaxKind.AmpersandToken,
+  ts.SyntaxKind.BarToken,
+  ts.SyntaxKind.CaretToken,
+  ts.SyntaxKind.LessThanLessThanToken,
+  ts.SyntaxKind.GreaterThanGreaterThanToken,
+  ts.SyntaxKind.GreaterThanGreaterThanGreaterThanToken,
+  ts.SyntaxKind.InstanceOfKeyword,
+  ts.SyntaxKind.InKeyword,
+]);
+
+/** Operators a value flows on through: `a || b`, `a ?? b`, the right of `a && b`. */
+const FLOWING_OPERATORS = new Set<ts.SyntaxKind>([
+  ts.SyntaxKind.AmpersandAmpersandToken,
+  ts.SyntaxKind.BarBarToken,
+  ts.SyntaxKind.QuestionQuestionToken,
+  ts.SyntaxKind.CommaToken,
+]);
+
+/** A matcher call of an `expect(...)` chain (`expect(x).toBe(y)`, `expect(x).not.toEqual(y)`, `expect(x).to.equal(y)`). */
+function matcherCall(call: ts.CallExpression): boolean {
+  let current: ts.Expression = skipParens(call.expression);
+
+  if (!ts.isPropertyAccessExpression(current) && !ts.isElementAccessExpression(current)) return false;
+
+  while (ts.isPropertyAccessExpression(current) || ts.isElementAccessExpression(current))
+    current = skipParens(current.expression);
+
+  return ts.isCallExpression(current) && (isExpectCall(current) || matcherCall(current));
+}
+
 /**
- * Whether a call hands a local helper a project value (an import of project code, or an instance of a project class
- * made there) as an argument whose parameter the helper calls or calls a method of (`function checkObj(o) {
- * o.price(1) }` called as `checkObj(svc)`): those calls run project code the helper's analysis does not resolve.
+ * Whether one use of a helper's parameter only reads it as a plain value: compared, tested, turned into a number or a
+ * string (`===`, `typeof`, `!`, arithmetic, a template), or handed to an assertion that reads it without running it
+ * (`expect(o).toBe(x)`, `expect(x).toEqual(o)`, `assert.equal(o, x)`). A value that flows on through `a || b` or
+ * `c ? a : b` is judged where it goes. Anything else may run code of it: a call or `new` of it or a member of it, a
+ * member read (a getter), destructuring, aliasing, storing, returning, spreading, iterating or awaiting it, and handing
+ * it to any other call, including an assertion that runs what it is given (`assert.throws(o)`) or calls it as a
+ * validator (`assert.throws(fn, o)`).
+ */
+function plainParameterUse(reference: ts.Identifier): boolean {
+  let current: ts.Node = reference;
+
+  for (;;) {
+    const parent: ts.Node | undefined = current.parent;
+
+    if (!parent) return false;
+
+    if (valueWrapper(parent)) {
+      current = parent;
+      continue;
+    }
+
+    if (ts.isBinaryExpression(parent)) {
+      const operator = parent.operatorToken.kind;
+
+      // A test (`o && …`, `o, …`): an object is always truthy, so only a primitive flows on from the left.
+      if (
+        parent.left === current &&
+        (operator === ts.SyntaxKind.AmpersandAmpersandToken || operator === ts.SyntaxKind.CommaToken)
+      )
+        return true;
+
+      if (FLOWING_OPERATORS.has(operator)) {
+        current = parent;
+        continue;
+      }
+
+      // Written (`o = …`, `o += 1`) rather than read, or read by a plain operator.
+      if (
+        parent.left === current &&
+        operator >= ts.SyntaxKind.FirstAssignment &&
+        operator <= ts.SyntaxKind.LastAssignment
+      )
+        return true;
+
+      return PLAIN_OPERATORS.has(operator);
+    }
+
+    if (ts.isConditionalExpression(parent)) {
+      if (parent.condition === current) return true;
+      current = parent;
+      continue;
+    }
+
+    if (
+      ts.isPrefixUnaryExpression(parent) ||
+      ts.isPostfixUnaryExpression(parent) ||
+      ts.isTypeOfExpression(parent) ||
+      ts.isVoidExpression(parent) ||
+      ts.isExpressionStatement(parent)
+    )
+      return true;
+
+    if (ts.isTemplateSpan(parent)) return !ts.isTaggedTemplateExpression(parent.parent.parent);
+
+    if (
+      (ts.isIfStatement(parent) || ts.isWhileStatement(parent) || ts.isDoStatement(parent)) &&
+      parent.expression === current
+    )
+      return true;
+
+    if (ts.isForStatement(parent) && parent.condition === current) return true;
+
+    if (ts.isCallExpression(parent) && parent.arguments.some((argument) => argument === current)) {
+      if (matcherCall(parent)) return true;
+
+      return (
+        (isExpectCall(parent) || isAssertCall(parent)) &&
+        runCallbackArgument(parent) !== current &&
+        assertValidatorArgument(parent) !== current
+      );
+    }
+
+    return false;
+  }
+}
+
+/**
+ * Whether a call hands a local helper a value that may be project code, to a parameter the helper may run code of
+ * (`function checkObj(o) { o.price(1) }` called as `checkObj(svc)`): what that runs, the helper's analysis does not
+ * resolve. A value may be project code unless it is shown not to be (see `mayBeProjectValue`); a parameter may run it
+ * unless every use of it only reads it as a plain value (see `plainParameterUse`). A destructured parameter, a rest
+ * parameter and `arguments` count as running what they get.
  */
 function projectValueCalledThroughParameter(node: Invocation, body: ts.Node, ctx: Ctx): boolean {
   const fn = body.parent;
 
   if (!ts.isCallExpression(node) || !fn || !isFunctionLike(fn)) return false;
   const { checker } = ctx;
-  const fromProject = (declaration: ts.Declaration) =>
-    ctx.projectSet.has(path.resolve(declaration.getSourceFile().fileName));
-  const declaredInProject = (node: ts.Node): boolean | undefined => {
-    let symbol = checker.getSymbolAtLocation(node);
+  const nodes = descendants(fn);
+  const readsArguments = nodes.some((each) => ts.isIdentifier(each) && each.text === 'arguments');
+  const mayRun = (parameter: ts.ParameterDeclaration): boolean => {
+    const name = parameter.name;
 
-    try {
-      if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
-    } catch {
-      return undefined;
-    }
-    const declarations = symbol?.declarations ?? [];
+    if (!ts.isIdentifier(name)) return true;
+    const symbol = checker.getSymbolAtLocation(name);
 
-    return declarations.length === 0 ? undefined : declarations.some(fromProject);
+    if (symbol === undefined) return true;
+
+    return nodes.some((each) => {
+      if (!ts.isIdentifier(each) || each === name || each.text !== name.text) return false;
+      const parent = each.parent;
+      const referenced =
+        ts.isShorthandPropertyAssignment(parent) && parent.name === each
+          ? checker.getShorthandAssignmentValueSymbol(parent)
+          : checker.getSymbolAtLocation(each);
+
+      return referenced === symbol && !inTypePosition(each) && !plainParameterUse(each);
+    });
   };
-  /** A project value: an import of project code, a member of one (`project.svc`, `mod.default`, `mod['svc']`), or an
-   * instance of a project class made there. A member that does not resolve counts when its root is a project import. */
-  const projectValue = (argument: ts.Expression): boolean => {
-    const value = skipValueWrappers(argument);
-    const name = ts.isNewExpression(value) ? skipValueWrappers(value.expression) : value;
+  const last = fn.parameters[fn.parameters.length - 1];
+  const rest = last?.dotDotDotToken !== undefined ? fn.parameters.length - 1 : undefined;
+  const receiving = (index: number, spread: boolean): ts.ParameterDeclaration[] => {
+    if (spread) return fn.parameters.slice(rest !== undefined ? Math.min(index, rest) : index);
+    const parameter = rest !== undefined && index >= rest ? last : fn.parameters[index];
 
-    if (ts.isIdentifier(name)) return declaredInProject(name) === true;
-
-    if (!ts.isPropertyAccessExpression(name) && !ts.isElementAccessExpression(name)) return false;
-    const member = ts.isPropertyAccessExpression(name) ? name.name : name.argumentExpression;
-    const known = declaredInProject(member);
-
-    if (known !== undefined) return known;
-    let root: ts.Expression = name;
-
-    while (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root))
-      root = skipValueWrappers(root.expression);
-
-    return ts.isIdentifier(root) && declaredInProject(root) === true;
+    return parameter ? [parameter] : [];
   };
 
   return node.arguments.some((argument, index) => {
-    const parameter = fn.parameters[index];
-
-    if (!parameter || !ts.isIdentifier(parameter.name) || !projectValue(argument)) return false;
-    const symbol = checker.getSymbolAtLocation(parameter.name);
+    const spread = ts.isSpreadElement(argument);
+    const value = spread ? argument.expression : argument;
 
     // A primitive (`const two = 2`) has only the methods of the standard library, which run no project code.
-    if (builtinValue(argument, checker)) return false;
-    const isParameter = (expression: ts.Expression | undefined) => {
-      const root = expression && rootIdentifierNode(skipValueWrappers(expression));
+    if ((!spread && builtinValue(value, checker)) || !mayBeProjectValue(value, ctx, new Set())) return false;
 
-      return root !== undefined && checker.getSymbolAtLocation(root) === symbol;
-    };
+    return readsArguments || receiving(index, spread).some(mayRun);
+  });
+}
 
-    // Any invocation of it or a member: a call, `new`, a tagged template; or it handed to a call or `new`, which may
-    // invoke it (`Reflect.construct(Ctor, [])`, `Reflect.apply(fn, null, [])`).
-    return descendants(body).some(
-      (child) =>
-        ((ts.isCallExpression(child) || ts.isNewExpression(child)) &&
-          (isParameter(child.expression) ||
-            // An assertion only reads what it is given, unless it runs it (`expect(f).toThrow()`, `assert.throws(f)`).
-            (ts.isCallExpression(child) && (isExpectCall(child) || isAssertCall(child))
-              ? isParameter(runCallbackArgument(child))
-              : (child.arguments ?? []).some((each) => isParameter(each))))) ||
-        (ts.isTaggedTemplateExpression(child) && isParameter(child.tag)),
-    );
+/**
+ * Whether a value handed to a helper may be project code. It is not when it is shown not to be: a literal, a call's
+ * result (what it returns is judged where it is called), a builtin or package value, or a local whose value is one of
+ * those. Object, array and function literals, and local functions and classes, are project code when they name any.
+ * `const` aliases, members (`project.svc`, `local.fn`), casts and `new` are followed back to their root. Anything
+ * else, a parameter, `this`, or a name that does not resolve, may be.
+ */
+function mayBeProjectValue(expression: ts.Expression, ctx: Ctx, seen: Set<ts.Node>): boolean {
+  const value = skipValueWrappers(expression);
+
+  if (
+    ts.isLiteralExpression(value) ||
+    ts.isNoSubstitutionTemplateLiteral(value) ||
+    ts.isTemplateExpression(value) ||
+    ts.isPrefixUnaryExpression(value) ||
+    ts.isTypeOfExpression(value) ||
+    ts.isVoidExpression(value) ||
+    ts.isCallExpression(value) ||
+    ts.isTaggedTemplateExpression(value) ||
+    value.kind === ts.SyntaxKind.TrueKeyword ||
+    value.kind === ts.SyntaxKind.FalseKeyword ||
+    value.kind === ts.SyntaxKind.NullKeyword
+  )
+    return false;
+
+  if (ts.isAwaitExpression(value)) {
+    const awaited = skipValueWrappers(value.expression);
+
+    return !ts.isCallExpression(awaited) && mayBeProjectValue(awaited, ctx, seen);
+  }
+
+  if (ts.isNewExpression(value)) return mayBeProjectValue(value.expression, ctx, seen);
+
+  if (ts.isPropertyAccessExpression(value) || ts.isElementAccessExpression(value))
+    return mayBeProjectValue(value.expression, ctx, seen);
+
+  if (ts.isConditionalExpression(value))
+    return mayBeProjectValue(value.whenTrue, ctx, seen) || mayBeProjectValue(value.whenFalse, ctx, seen);
+
+  if (ts.isBinaryExpression(value)) {
+    const operator = value.operatorToken.kind;
+
+    if (PLAIN_OPERATORS.has(operator)) return false;
+
+    if (operator === ts.SyntaxKind.CommaToken) return mayBeProjectValue(value.right, ctx, seen);
+
+    if (FLOWING_OPERATORS.has(operator))
+      return mayBeProjectValue(value.left, ctx, seen) || mayBeProjectValue(value.right, ctx, seen);
+
+    return true;
+  }
+
+  if (
+    ts.isObjectLiteralExpression(value) ||
+    ts.isArrayLiteralExpression(value) ||
+    ts.isArrowFunction(value) ||
+    ts.isFunctionExpression(value) ||
+    ts.isClassExpression(value)
+  )
+    return namesProjectValue(value, ctx, seen);
+
+  if (ts.isIdentifier(value)) return identifierMayBeProject(value, ctx, seen);
+
+  return true;
+}
+
+/** Whether a name may stand for project code (see `mayBeProjectValue`). */
+/**
+ * Whether a parameter is filled in by the test runner: one of a callback written in a test, suite or hook registration
+ * or a subtest (`test('x', (t) => …)`, `t.test('y', (t) => …)`), or of the function passed by name that is being read
+ * as a test's callback.
+ */
+function runnerSuppliedParameter(declaration: ts.ParameterDeclaration, checker: ts.TypeChecker): boolean {
+  const fn = declaration.parent;
+
+  if (contextCallback === fn) return true;
+
+  if (!isFunction(fn)) return false;
+  const call = fn.parent;
+
+  if (!ts.isCallExpression(call) || !call.arguments.some((argument) => argument === fn)) return false;
+  const callee = skipParens(call.expression);
+
+  return (
+    testRegistration(call) !== undefined ||
+    describeRegistration(call) !== undefined ||
+    runner.hooks.has(runnerExport(callee)?.name ?? '') ||
+    (ts.isPropertyAccessExpression(callee) &&
+      callee.name.text === 'test' &&
+      ts.isIdentifier(callee.expression) &&
+      isTestContext(callee.expression, checker))
+  );
+}
+
+function identifierMayBeProject(identifier: ts.Identifier, ctx: Ctx, seen: Set<ts.Node>): boolean {
+  const { checker } = ctx;
+  const parent = identifier.parent;
+  let symbol =
+    ts.isShorthandPropertyAssignment(parent) && parent.name === identifier
+      ? checker.getShorthandAssignmentValueSymbol(parent)
+      : checker.getSymbolAtLocation(identifier);
+
+  if (symbol === undefined) return identifier.text !== 'undefined';
+  const imported = symbol.declarations?.[0];
+
+  try {
+    if (symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+  } catch {
+    return true;
+  }
+  const declarations = symbol.declarations ?? [];
+
+  // An import that does not resolve: of a package when it names one (`node:assert`, `lodash`), which is not project
+  // code; a relative import may be.
+  if (declarations.length === 0) {
+    const from = imported && ts.findAncestor(imported, ts.isImportDeclaration);
+
+    if (from && ts.isStringLiteral(from.moduleSpecifier)) return /^[./]/.test(from.moduleSpecifier.text);
+
+    return identifier.text !== 'undefined';
+  }
+
+  return declarations.some((declaration) => {
+    const file = declaration.getSourceFile();
+    const fileName = path.resolve(file.fileName);
+
+    if (ctx.projectSet.has(fileName)) return true;
+
+    // The standard library or a package: not project code.
+    if (file.isDeclarationFile || fileName.split(path.sep).includes('node_modules')) return false;
+
+    if (seen.has(declaration)) return false;
+    seen.add(declaration);
+
+    // What the runner hands a test, suite or hook callback (a context, `done`): not project code. How a context is
+    // used is judged by the context rules (see `handsContextToMixedCallback`).
+    if (ts.isParameter(declaration)) return !runnerSuppliedParameter(declaration, checker);
+
+    if (ts.isVariableDeclaration(declaration)) {
+      const constant =
+        ts.isVariableDeclarationList(declaration.parent) &&
+        (declaration.parent.flags & ts.NodeFlags.Const) !== 0;
+
+      if (!declaration.initializer || !(constant || neverReassigned(declaration, checker))) return true;
+
+      return mayBeProjectValue(declaration.initializer, ctx, seen);
+    }
+
+    if (ts.isFunctionDeclaration(declaration) || ts.isClassDeclaration(declaration))
+      return namesProjectValue(declaration, ctx, seen);
+
+    return !ts.isEnumDeclaration(declaration);
+  });
+}
+
+/**
+ * Whether a literal, function or class names project code: any name in it, in a value position and declared outside
+ * it, that may stand for project code. Property names and types are not values.
+ */
+function namesProjectValue(node: ts.Node, ctx: Ctx, seen: Set<ts.Node>): boolean {
+  const { checker } = ctx;
+
+  return descendants(node).some((each) => {
+    if (!ts.isIdentifier(each) || each.text === 'arguments' || inTypePosition(each)) return false;
+    const parent = each.parent;
+
+    if (
+      (ts.isPropertyAccessExpression(parent) && parent.name === each) ||
+      ((ts.isPropertyAssignment(parent) ||
+        ts.isMethodDeclaration(parent) ||
+        ts.isPropertyDeclaration(parent) ||
+        ts.isGetAccessorDeclaration(parent) ||
+        ts.isSetAccessorDeclaration(parent) ||
+        ts.isPropertySignature(parent) ||
+        ts.isJsxAttribute(parent)) &&
+        parent.name === each) ||
+      (ts.isLabeledStatement(parent) && parent.label === each) ||
+      (ts.isBreakOrContinueStatement(parent) && parent.label === each) ||
+      // `{ a: x }` in a binding pattern: the property name is not a value.
+      (ts.isBindingElement(parent) && parent.propertyName === each) ||
+      ts.isQualifiedName(parent)
+    )
+      return false;
+    const symbol =
+      ts.isShorthandPropertyAssignment(parent) && parent.name === each
+        ? checker.getShorthandAssignmentValueSymbol(parent)
+        : checker.getSymbolAtLocation(each);
+
+    // Declared inside it: its own parameters, locals and members.
+    if (
+      symbol?.declarations?.length &&
+      symbol.declarations.every((declaration) => contains(node, declaration))
+    )
+      return false;
+
+    return identifierMayBeProject(each, ctx, seen);
   });
 }
 
