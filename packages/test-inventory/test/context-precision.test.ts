@@ -2236,4 +2236,49 @@ describe('test contexts and ordinary helpers', () => {
     expect(byName(tests, 'relative require').suspicions).toContain('opaque_call');
     expect(byName(tests, 'relative require').suspicions).not.toContain('no_assertion');
   });
+
+  it('takes a table row for what the table holds', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/table.test.ts': `
+        import { describe, expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        function check(o) { expect(o.price(1)).toBe(2); }
+        function same(n) { expect(n).toBe(1); }
+        test.each([svc])('project row', (row) => { check(row); });
+        test.each\`
+          row
+          \${svc}
+        \`('project template row', ({ row }) => { check(row); });
+        test.for([[svc]])('project for row', ([row]) => { check(row); });
+        describe.each([svc])('suite %#', (row) => { test('project suite row', () => { check(row); }); });
+        test.each([1, 2])('plain row', (n) => { same(n); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of ['project row', 'project template row', 'project for row', 'project suite row'])
+      expect(byName(tests, name).suspicions, name).toContain('opaque_call');
+    expect(byName(tests, 'plain row').suspicions).not.toContain('opaque_call');
+  });
+
+  it('takes no closure a standard library call runs and lets go for one handed to project code', () => {
+    const root = tempProject({
+      'src/svc.ts': 'export const svc = { run(fns: Array<() => void>) { for (const fn of fns) fn(); } };\n',
+      'test/consumed.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        let mapped = false;
+        svc.run([1].map(() => { mapped = true; return () => {}; }));
+        let handed = false;
+        svc.run([() => { handed = true; }]);
+        test('mapped', () => { expect(mapped).toBe(true); });
+        test('handed', () => { expect(handed).toBe(true); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    expect(byName(tests, 'mapped').suspicions).not.toContain('opaque_call');
+    expect(byName(tests, 'handed').suspicions).toContain('opaque_call');
+  });
 });

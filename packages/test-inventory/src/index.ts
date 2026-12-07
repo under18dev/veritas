@@ -11160,6 +11160,24 @@ function nameRebound(identifier: ts.Identifier): boolean {
 }
 
 /** Calls that define or redefine a property (`Object.defineProperty(o, 'x', { get })`), or replace a prototype. */
+/** Methods of the standard library that run the callbacks they are given during the call and keep none. */
+const CONSUMING_METHODS = new Set([
+  'map',
+  'forEach',
+  'filter',
+  'reduce',
+  'reduceRight',
+  'some',
+  'every',
+  'find',
+  'findIndex',
+  'findLast',
+  'findLastIndex',
+  'flatMap',
+  'sort',
+  'toSorted',
+  'from',
+]);
 const DESCRIPTOR_WRITERS = new Set([
   'defineProperty',
   'defineProperties',
@@ -11545,9 +11563,36 @@ function assertionReadsProjectSideEffect(
         (calls.has(parent) || isProjectCall(parent))
       )
         return parent;
+
+      // Run and let go by a call of the standard library before the project gets anything (`[1].map(() => …)`): what
+      // it is handed is that call's result, not the closure. Any other call may hand it on.
+      if (
+        ts.isCallExpression(parent) &&
+        parent.arguments.includes(current as ts.Expression) &&
+        consumes(parent)
+      )
+        return undefined;
     }
 
     return undefined;
+  };
+  /** A standard library call that runs the callbacks it is given and keeps none (`map`, `forEach`, `Array.from`). */
+  const consumes = (call: ts.CallExpression): boolean => {
+    const callee = skipParens(call.expression);
+
+    if (!ts.isPropertyAccessExpression(callee) || !CONSUMING_METHODS.has(callee.name.text)) return false;
+    const declarations = checker.getSymbolAtLocation(callee.name)?.declarations ?? [];
+
+    return (
+      declarations.length > 0 &&
+      declarations.every((declaration) => {
+        const file = declaration.getSourceFile();
+
+        return (
+          file.isDeclarationFile && /[\\/]typescript[\\/]lib[\\/]lib\.[^\\/]*\.d\.ts$/.test(file.fileName)
+        );
+      })
+    );
   };
   /**
    * Whether a closure the test itself hands on at `call` may write before an assertion reads it: the call comes before
@@ -12609,7 +12654,9 @@ function callResultMayBeProject(
 function runnerSuppliedParameter(declaration: ts.ParameterDeclaration, checker: ts.TypeChecker): boolean {
   const fn = declaration.parent;
 
-  if (contextCallback === fn) return true;
+  // A table row (`test.each([svc])('x', (row) => …)`) is the table's, not the runner's (see `tableRows`).
+  if (contextCallback === fn)
+    return contextCallbackIndex !== undefined && fn.parameters[contextCallbackIndex] === declaration;
 
   if (!isFunction(fn)) return false;
   const call = fn.parent;
@@ -12617,15 +12664,49 @@ function runnerSuppliedParameter(declaration: ts.ParameterDeclaration, checker: 
   if (!ts.isCallExpression(call) || !call.arguments.some((argument) => argument === fn)) return false;
   const callee = skipParens(call.expression);
 
+  if (testRegistration(call) !== undefined || describeRegistration(call) !== undefined) {
+    const index = registrationContextIndex(call);
+
+    return index !== undefined && fn.parameters[index] === declaration;
+  }
+
   return (
-    testRegistration(call) !== undefined ||
-    describeRegistration(call) !== undefined ||
     runner.hooks.has(runnerExport(callee)?.name ?? '') ||
     (ts.isPropertyAccessExpression(callee) &&
       callee.name.text === 'test' &&
       ts.isIdentifier(callee.expression) &&
       isTestContext(callee.expression, checker))
   );
+}
+
+/**
+ * The table a parameter of a table registration's callback takes its rows from (`test.each([svc])`, `it.each`
+ * with a template table, `describe.each`, Vitest's `test.for`): its arguments, or the values in a template table.
+ * Undefined for any other parameter.
+ */
+function tableRows(declaration: ts.ParameterDeclaration): readonly ts.Expression[] | undefined {
+  const fn = declaration.parent;
+  const call = fn.parent;
+
+  if (
+    !isFunction(fn) ||
+    !call ||
+    !ts.isCallExpression(call) ||
+    !call.arguments.some((argument) => argument === fn)
+  )
+    return undefined;
+
+  if (testRegistration(call) === undefined && describeRegistration(call) === undefined) return undefined;
+  const factory = skipParens(call.expression);
+
+  if (ts.isCallExpression(factory)) return factory.arguments;
+
+  if (ts.isTaggedTemplateExpression(factory))
+    return ts.isTemplateExpression(factory.template)
+      ? factory.template.templateSpans.map((span) => span.expression)
+      : [];
+
+  return undefined;
 }
 
 /** Whether a name may stand for project code (see `mayBeProjectValue`). */
@@ -12674,7 +12755,13 @@ function identifierMayBeProject(identifier: ts.Identifier, ctx: Ctx, seen: Set<t
 
     // What the runner hands a test, suite or hook callback (a context, `done`): not project code. How a context is
     // used is judged by the context rules (see `handsContextToMixedCallback`).
-    if (ts.isParameter(declaration)) return !runnerSuppliedParameter(declaration, checker);
+    if (ts.isParameter(declaration)) {
+      if (runnerSuppliedParameter(declaration, checker)) return false;
+      // A row of a table written in place: project code when anything in the table may be.
+      const rows = tableRows(declaration);
+
+      return rows === undefined || rows.some((row) => mayBeProjectValue(row, ctx, seen));
+    }
 
     if (ts.isVariableDeclaration(declaration)) {
       const constant =
