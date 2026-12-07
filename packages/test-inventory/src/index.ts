@@ -11461,10 +11461,9 @@ function assertionReadsProjectSideEffect(
   if (read.size === 0) return false;
   const calls = new Set<ts.Node>(projectCalls);
   /**
-   * Whether a node is inside what a project call is handed: a call of the test, or one anywhere in the file
+   * The project call whose arguments hold a node: a call of the test, or one anywhere in the file
    * (`app.get('/stream', (c) => streamSSE(c, …))` in a `describe`, `stream.onAbort(() => …)`).
    */
-  const insideHanded = (node: ts.Node): boolean => handingCall(node) !== undefined;
   const handingCall = (node: ts.Node): ts.CallExpression | undefined => {
     for (
       let current: ts.Node = node;
@@ -11502,7 +11501,11 @@ function assertionReadsProjectSideEffect(
         ? fn.parent.name
         : undefined;
   /** Whether a name is used in what project calls are handed, directly or through a constant that holds it. */
-  const handedByName = (name: ts.Identifier, depth: number): boolean => {
+  const handedByName = (
+    name: ts.Identifier,
+    depth: number,
+    accept: (call: ts.CallExpression) => boolean = () => true,
+  ): boolean => {
     const symbol = checker.getSymbolAtLocation(name);
 
     if (!symbol) return false;
@@ -11510,7 +11513,9 @@ function assertionReadsProjectSideEffect(
     for (const node of descendants(source)) {
       if (!ts.isIdentifier(node) || node === name || checker.getSymbolAtLocation(node) !== symbol) continue;
 
-      if (insideHanded(node)) return true;
+      const handing = handingCall(node);
+
+      if (handing !== undefined && accept(handing)) return true;
 
       // `const middleware = [first, second]`, `const app = { onAbort: handler }`.
       if (depth < 2)
@@ -11520,7 +11525,7 @@ function assertionReadsProjectSideEffect(
           current = current.parent
         )
           if (ts.isVariableDeclaration(current)) {
-            if (ts.isIdentifier(current.name) && handedByName(current.name, depth + 1)) return true;
+            if (ts.isIdentifier(current.name) && handedByName(current.name, depth + 1, accept)) return true;
             break;
           }
     }
@@ -11663,7 +11668,9 @@ function assertionReadsProjectSideEffect(
       }
       const name = nameOf(current);
 
-      if (name && handedByName(name, 0)) return true;
+      // Handed by name (`svc.run(writer)`): by the test itself, only when that can happen before a read.
+      if (name && handedByName(name, 0, (call) => !contains(body, call) || handedBeforeRead(call, symbol)))
+        return true;
     }
   }
 
@@ -11837,6 +11844,8 @@ function plainParameterUse(
   let current: ts.Node = reference;
   // The type of what `current` holds, as the call hands it: a member read is a plain read of a data property of it.
   let type: ts.Type | undefined = given;
+  // Whether what `current` holds is shown to be a plain object, whose members can be read without running a trap.
+  let plain = readable;
   const primitive = () => type !== undefined && primitiveType(type);
 
   for (;;) {
@@ -11851,11 +11860,11 @@ function plainParameterUse(
       (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) &&
       parent.expression === current
     ) {
+      // A member of a primitive (`c.limit.toFixed(0)`) is the standard library's.
+      if (primitive()) return true;
       const name = memberName(parent);
       const property =
-        name !== undefined && type !== undefined && readable
-          ? checker.getPropertyOfType(type, name)
-          : undefined;
+        name !== undefined && type !== undefined && plain ? checker.getPropertyOfType(type, name) : undefined;
 
       if (
         property === undefined ||
@@ -11864,6 +11873,15 @@ function plainParameterUse(
       )
         return false;
       type = checker.getTypeOfSymbol(property);
+      // The next read is plain only when this member is itself shown to be a plain object (`{ nested: { … } }`),
+      // never a Proxy it may hold (`o.nested.price`).
+      const declaration = property.valueDeclaration;
+      plain =
+        primitiveType(type) ||
+        (declaration !== undefined &&
+          (ts.isPropertyAssignment(declaration) || ts.isPropertyDeclaration(declaration)) &&
+          declaration.initializer !== undefined &&
+          plainObject(declaration.initializer, checker, 0));
       current = parent;
       continue;
     }
@@ -12430,7 +12448,10 @@ function identifierMayBeProject(identifier: ts.Identifier, ctx: Ctx, seen: Set<t
 
       return (
         mayBeProjectValue(declaration.initializer, ctx, seen) ||
-        (ts.isIdentifier(declaration.name) && storesProjectValue(declaration.name, ctx, seen))
+        // A container made here (`{}`, `[]`, `new Map()`) may be given project code later.
+        (ts.isIdentifier(declaration.name) &&
+          container(declaration.initializer) &&
+          storesProjectValue(declaration.name, ctx, seen))
       );
     }
 
@@ -12444,7 +12465,8 @@ function identifierMayBeProject(identifier: ts.Identifier, ctx: Ctx, seen: Set<t
 /**
  * Whether a local container is ever given project code after it is made: a member written (`holder.svc = svc`,
  * `holder[k] = svc`), a method of it or a member called with one (`holder.push(svc)`, `map.set(k, svc)`), or it handed to
- * a call with one (`Object.assign(holder, { svc })`).
+ * a call with one (`Object.assign(holder, { svc })`) or to project code. A container that escapes under another name
+ * (`const alias = holder`, returned, put in a literal) may be given anything there, so it counts too.
  */
 function storesProjectValue(name: ts.Identifier, ctx: Ctx, seen: Set<ts.Node>): boolean {
   const { checker } = ctx;
@@ -12492,9 +12514,88 @@ function storesProjectValue(name: ts.Identifier, ctx: Ctx, seen: Set<ts.Node>): 
       ts.isCallExpression(parent) &&
       parent.arguments.some((argument) => argument === chain)
     )
-      return handed(parent);
+      // Or handed to project code, or to a local function naming any, which may put project code in it.
+      return handed(parent) || calleeMayStore(parent, chain as ts.Expression, ctx, seen);
 
-    return false;
+    // Escaped under another name (`const alias = holder`, `x = holder`, returned, put in a literal): what is written
+    // through that is not followed.
+    return (
+      (ts.isVariableDeclaration(parent) && parent.initializer === chain) ||
+      (ts.isBinaryExpression(parent) &&
+        parent.right === chain &&
+        parent.operatorToken.kind === ts.SyntaxKind.EqualsToken) ||
+      ts.isReturnStatement(parent) ||
+      (ts.isArrowFunction(parent) && parent.body === chain) ||
+      (ts.isPropertyAssignment(parent) && parent.initializer === chain) ||
+      ts.isShorthandPropertyAssignment(parent) ||
+      ts.isArrayLiteralExpression(parent)
+    );
+  });
+}
+
+/** An object or array literal, or an instance made with `new`: something members can be put in. */
+function container(initializer: ts.Expression): boolean {
+  const value = skipValueWrappers(initializer);
+
+  return (
+    ts.isObjectLiteralExpression(value) || ts.isArrayLiteralExpression(value) || ts.isNewExpression(value)
+  );
+}
+
+/**
+ * Whether a call a container is handed to may put project code in it: a call of project code, or of a local function
+ * whose parameter does (see `storesProjectValue`).
+ */
+function calleeMayStore(
+  call: ts.CallExpression,
+  argument: ts.Expression,
+  ctx: Ctx,
+  seen: Set<ts.Node>,
+): boolean {
+  const { checker } = ctx;
+  const value = skipValueWrappers(call.expression);
+  const named = ts.isPropertyAccessExpression(value)
+    ? value.name
+    : ts.isIdentifier(value)
+      ? value
+      : undefined;
+
+  if (named === undefined) return true;
+  let symbol = checker.getSymbolAtLocation(named);
+
+  try {
+    if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+  } catch {
+    return true;
+  }
+  const declarations = symbol?.declarations ?? [];
+
+  if (declarations.length === 0) return false;
+
+  return declarations.some((declaration) => {
+    const file = declaration.getSourceFile();
+    const fileName = path.resolve(file.fileName);
+
+    if (ctx.projectSet.has(fileName)) return true;
+
+    if (file.isDeclarationFile || fileName.split(path.sep).includes('node_modules')) return false;
+    const fn =
+      ts.isVariableDeclaration(declaration) && declaration.initializer
+        ? skipValueWrappers(declaration.initializer)
+        : declaration;
+
+    if (!isFunctionLike(fn)) return true;
+    // A local function: what it does with the parameter it gets the container in, judged the same way. A rest or
+    // destructured parameter, or none (`arguments`), may do anything.
+    const index = call.arguments.indexOf(argument);
+    const parameter = fn.parameters[index];
+
+    if (parameter === undefined || parameter.dotDotDotToken || !ts.isIdentifier(parameter.name)) return true;
+
+    if (seen.has(parameter)) return false;
+    seen.add(parameter);
+
+    return storesProjectValue(parameter.name, ctx, seen);
   });
 }
 

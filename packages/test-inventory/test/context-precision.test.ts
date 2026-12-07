@@ -1814,4 +1814,82 @@ describe('test contexts and ordinary helpers', () => {
       expect(byName(tests, name).suspicions, name).toContain('opaque_call');
     expect(byName(tests, 'spread literal').suspicions).not.toContain('opaque_call');
   });
+
+  it('reads a nested member as plain only when every receiver is shown plain', () => {
+    const root = tempProject({
+      'src/cfg.ts': [
+        'export const deep = { nested: { limit: 3 } };',
+        'export const trapped = { nested: new Proxy({ limit: 3 }, {}) };',
+        '',
+      ].join('\n'),
+      'test/nested.test.ts': `
+        import { expect, test } from 'vitest';
+        import { deep, trapped } from '../src/cfg';
+        function readNested(c) { expect(c.nested.limit).toBe(3); expect(c.nested.limit.toFixed(0)).toBe('3'); }
+        test('plain nested', () => { readNested(deep); });
+        test('proxy nested', () => { readNested(trapped); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    expect(byName(tests, 'plain nested').suspicions).not.toContain('opaque_call');
+    expect(byName(tests, 'proxy nested').suspicions).toContain('opaque_call');
+  });
+
+  it('takes a container that escapes under another name as project code', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/alias.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        const holder: any = {};
+        const alias = holder;
+        alias.svc = svc;
+        const kept: any = {};
+        kept.n = 1;
+        function check(o) { expect(o.svc.price(1)).toBe(2); }
+        test('aliased container', () => { check(holder); });
+        test('plain container', () => { check(kept); });
+        function fill(o) { o.svc = svc; }
+        function encode(o) { return JSON.stringify(o) + String(svc); }
+        const filled: any = {};
+        fill(filled);
+        const encoded: any = {};
+        encode(encoded);
+        test('filled by a local function', () => { check(filled); });
+        test('read by a local function', () => { check(encoded); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of ['aliased container', 'filled by a local function'])
+      expect(byName(tests, name).suspicions, name).toContain('opaque_call');
+    for (const name of ['plain container', 'read by a local function'])
+      expect(byName(tests, name).suspicions, name).not.toContain('opaque_call');
+  });
+
+  it('orders a writer handed by name like one handed inline', () => {
+    const root = tempProject({
+      'src/app.ts': 'export class App { on(handler: () => void) { handler(); } }\n',
+      'test/named.test.ts': `
+        import { expect, it } from 'vitest';
+        import { App } from '../src/app';
+        it('after', () => {
+          let hit = false;
+          const writer = () => { hit = true; };
+          expect(hit).toBe(false);
+          new App().on(writer);
+        });
+        it('in a loop', () => {
+          let hit = false;
+          const writer = () => { hit = true; };
+          for (let i = 0; i < 2; i++) { expect(hit).toBe(i > 0); new App().on(writer); }
+        });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    expect(byName(tests, 'after').suspicions).not.toContain('opaque_call');
+    expect(byName(tests, 'in a loop').suspicions).toContain('opaque_call');
+  });
 });
