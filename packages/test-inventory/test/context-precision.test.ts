@@ -1319,7 +1319,8 @@ describe('test contexts and ordinary helpers', () => {
       'src/svc.ts': `${SERVICE}export const cfg = { limit: 3 };\nexport const lazy = { get limit() { return 3; } };\n`,
       'test/matchers.test.ts': `
         import { expect, test } from 'vitest';
-        import { svc, value, cfg, lazy } from '../src/svc';
+        import { svc, value, lazy } from '../src/svc';
+        const cfg = { limit: 3, svc };
         function satisfies(f) { expect(2).toSatisfy(f); }
         function compares(f) { expect(2).toBe(f); }
         function readCfg(c) { expect(c.limit).toBe(3); }
@@ -1368,7 +1369,8 @@ describe('test contexts and ordinary helpers', () => {
       'src/svc.ts': `${SERVICE}export const cfg = { limit: 3 };\n`,
       'test/coerce.test.ts': `
         import { expect, test } from 'vitest';
-        import { svc, cfg } from '../src/svc';
+        import { svc } from '../src/svc';
+        const cfg = { limit: 3, svc };
         function adds(o) { expect(o + 1).toBe(2); }
         function relates(o) { expect(o < 2).toBe(true); }
         function templates(o) { expect(\`\${o}\`).toBe('x'); }
@@ -1777,10 +1779,14 @@ describe('test contexts and ordinary helpers', () => {
       ].join('\n'),
       'test/proxy.test.ts': `
         import { expect, test } from 'vitest';
-        import { cfg, proxied, plain, make } from '../src/cfg';
+        import { cfg as projectCfg, proxied, make } from '../src/cfg';
+        const cfg = { limit: 3, proxied };
+        class Plain { limit = 3; held = proxied; }
+        const plain = new Plain();
         function readCfg(c) { expect(c.limit).toBe(3); }
         test('object literal', () => { readCfg(cfg); });
         test('class instance', () => { readCfg(plain); });
+        test('project object', () => { readCfg(projectCfg); });
         test('proxy', () => { readCfg(proxied); });
         test('call result', () => { readCfg(make()); });
       `,
@@ -1789,7 +1795,8 @@ describe('test contexts and ordinary helpers', () => {
 
     for (const name of ['object literal', 'class instance'])
       expect(byName(tests, name).suspicions, name).not.toContain('opaque_call');
-    for (const name of ['proxy', 'call result'])
+    // Project code may redefine what it declares (`Object.defineProperty`), or hand it to code that does.
+    for (const name of ['proxy', 'call result', 'project object'])
       expect(byName(tests, name).suspicions, name).toContain('opaque_call');
   });
 
@@ -1817,14 +1824,12 @@ describe('test contexts and ordinary helpers', () => {
 
   it('reads a nested member as plain only when every receiver is shown plain', () => {
     const root = tempProject({
-      'src/cfg.ts': [
-        'export const deep = { nested: { limit: 3 } };',
-        'export const trapped = { nested: new Proxy({ limit: 3 }, {}) };',
-        '',
-      ].join('\n'),
+      'src/svc.ts': SERVICE,
       'test/nested.test.ts': `
         import { expect, test } from 'vitest';
-        import { deep, trapped } from '../src/cfg';
+        import { svc } from '../src/svc';
+        const deep = { nested: { limit: 3 }, svc };
+        const trapped = { nested: new Proxy({ limit: 3 }, {}), svc };
         function readNested(c) { expect(c.nested.limit).toBe(3); expect(c.nested.limit.toFixed(0)).toBe('3'); }
         test('plain nested', () => { readNested(deep); });
         test('proxy nested', () => { readNested(trapped); });
@@ -1891,5 +1896,102 @@ describe('test contexts and ordinary helpers', () => {
 
     expect(byName(tests, 'after').suspicions).not.toContain('opaque_call');
     expect(byName(tests, 'in a loop').suspicions).toContain('opaque_call');
+  });
+
+  it('keeps a getter read while evaluating a helper argument opaque, whatever it gives', () => {
+    const root = tempProject({
+      'src/svc.ts':
+        'export const svc = { get price() { return 2; } };\nexport enum Alg { RS256 = "RS256" }\n',
+      'test/getter.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc, Alg } from '../src/svc';
+        const local = { n: 2 };
+        function check(x) { expect(x).toBe(2); }
+        test('getter', () => { check(svc.price); });
+        test('getter in an expression', () => { check(svc.price + 0); });
+        test('enum member', () => { check(Alg.RS256); });
+        test('local data member', () => { check(local.n); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of ['getter', 'getter in an expression'])
+      expect(byName(tests, name).suspicions, name).toContain('opaque_call');
+    for (const name of ['enum member', 'local data member'])
+      expect(byName(tests, name).suspicions, name).not.toContain('opaque_call');
+  });
+
+  it('reads no member as plain of an object whose properties may be redefined', () => {
+    const root = tempProject({
+      'src/svc.ts': [
+        'export const svc = { price: 2 };',
+        "Object.defineProperty(svc, 'price', { get() { return 3; } });",
+        '',
+      ].join('\n'),
+      'test/redefined.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        function check(o) { expect(o.price).toBe(3); }
+        test('project object', () => { check(svc); });
+      `,
+      'test/local.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        const holder = { price: 3, svc };
+        Object.defineProperty(holder, 'price', { get() { return 3; } });
+        function check(o) { expect(o.price).toBe(3); }
+        test('redefined local', () => { check(holder); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of ['project object', 'redefined local'])
+      expect(byName(tests, name).suspicions, name).toContain('opaque_call');
+  });
+
+  it('takes no local variable of the same name for a rebound global', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/shadow.test.ts': `
+        import { value } from '../src/svc';
+        function unused() { let expect; expect = () => {}; return expect; }
+        test('shadowed elsewhere', () => { expect(value(1)).toBe(2); });
+      `,
+      'test/global.test.ts': `
+        import { value } from '../src/svc';
+        (globalThis as any).expect = () => ({ toBe() {} });
+        test('written through globalThis', () => { expect(value(1)).toBe(2); });
+      `,
+      'test/plain.test.ts': `
+        import { value } from '../src/svc';
+        expect = (() => ({ toBe() {} })) as any;
+        test('written plainly', () => { expect(value(1)).toBe(2); });
+      `,
+    });
+    const { tests } = inventory(root, jest.recognition);
+    const asserted = (name: string) => byName(tests, name).targetCalls.some((call) => call.asserted);
+
+    expect(asserted('shadowed elsewhere')).toBe(true);
+    expect(asserted('written through globalThis')).toBe(false);
+    expect(asserted('written plainly')).toBe(false);
+  });
+
+  it('takes a loop variable over a list for what the list holds', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/loop.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        const plainCases = [{ hash: 'SHA-256' }];
+        const projectCases = [{ hash: 'SHA-256', svc }];
+        function check(o) { expect(String(o)).toBe('x'); }
+        for (const tc of plainCases) test('plain case', () => { check({ h: tc.hash }); });
+        for (const tc of projectCases) test('project case', () => { check(tc); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    expect(byName(tests, 'plain case').suspicions).not.toContain('opaque_call');
+    expect(byName(tests, 'project case').suspicions).toContain('opaque_call');
   });
 });

@@ -11081,28 +11081,75 @@ const writtenSymbols = new WeakMap<ts.SourceFile, WeakMap<ts.Symbol, boolean>>()
 function nameRebound(identifier: ts.Identifier): boolean {
   const source = identifier.getSourceFile();
   const symbol = runnerChecker?.getSymbolAtLocation(identifier);
-
-  if (symbol && runnerChecker) return symbolWritten(symbol, source, runnerChecker);
   let names = writtenGlobals.get(source);
 
   if (names === undefined) {
-    const found = new Set<string>();
+    const found = { plain: new Set<string>(), global: new Set<string>() };
+    const globalObject = (expression: ts.Expression) => {
+      const value = skipValueWrappers(expression);
 
-    for (const node of descendants(source))
-      if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+      return ts.isIdentifier(value) && GLOBAL_OBJECTS.has(value.text);
+    };
+
+    for (const node of descendants(source)) {
+      if (
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+        node.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+      ) {
         const target = skipValueWrappers(node.left);
 
-        if (ts.isIdentifier(target)) found.add(target.text);
+        // `expect = …` of a name nothing declares (a local `let expect` is another variable), and
+        // `globalThis.expect = …`.
+        if (
+          ts.isIdentifier(target) &&
+          !(runnerChecker?.getSymbolAtLocation(target)?.declarations?.length ?? 0)
+        )
+          found.plain.add(target.text);
+        else if (
+          (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) &&
+          globalObject(target.expression)
+        )
+          found.global.add(memberName(target) ?? COMPUTED_MEMBER);
       }
+
+      // `Object.defineProperty(globalThis, 'expect', …)`, `Reflect.defineProperty(…)`.
+      if (ts.isCallExpression(node)) {
+        const callee = skipParens(node.expression);
+        const [target, key] = node.arguments;
+
+        if (
+          ts.isPropertyAccessExpression(callee) &&
+          DESCRIPTOR_WRITERS.has(callee.name.text) &&
+          target !== undefined &&
+          globalObject(target)
+        )
+          found.global.add(key && ts.isStringLiteralLike(key) ? key.text : COMPUTED_MEMBER);
+      }
+    }
     names = found;
     writtenGlobals.set(source, names);
   }
 
-  return names.has(identifier.text);
+  // Written through the global object (or under a name not read): may be any global.
+  if (names.global.has(identifier.text) || names.global.has(COMPUTED_MEMBER)) return true;
+
+  if (symbol && runnerChecker) return symbolWritten(symbol, source, runnerChecker);
+
+  return names.plain.has(identifier.text);
 }
 
-/** The plain names each file assigns (`name = …`), for globals the checker does not know. */
-const writtenGlobals = new WeakMap<ts.SourceFile, Set<string>>();
+/** Calls that define or redefine a property (`Object.defineProperty(o, 'x', { get })`), or replace a prototype. */
+const DESCRIPTOR_WRITERS = new Set([
+  'defineProperty',
+  'defineProperties',
+  'setPrototypeOf',
+  '__defineGetter__',
+  '__defineSetter__',
+]);
+
+/** The names each file assigns, for globals the checker does not know: plainly, or through the global object. */
+const writtenGlobals = new WeakMap<ts.SourceFile, { plain: Set<string>; global: Set<string> }>();
 
 /** Whether a file writes a variable anywhere (see `neverReassigned` for the forms). */
 function symbolWritten(symbol: ts.Symbol, source: ts.SourceFile, checker: ts.TypeChecker): boolean {
@@ -11873,15 +11920,22 @@ function plainParameterUse(
       )
         return false;
       type = checker.getTypeOfSymbol(property);
-      // The next read is plain only when this member is itself shown to be a plain object (`{ nested: { … } }`),
-      // never a Proxy it may hold (`o.nested.price`).
+      // The next read is plain only when this member is itself a plain object written in place (`{ nested: { … } }`),
+      // never a Proxy or a value held elsewhere that it may hold (`o.nested.price`).
       const declaration = property.valueDeclaration;
+      const initializer =
+        declaration !== undefined &&
+        (ts.isPropertyAssignment(declaration) || ts.isPropertyDeclaration(declaration)) &&
+        declaration.initializer !== undefined
+          ? skipValueWrappers(declaration.initializer)
+          : undefined;
       plain =
         primitiveType(type) ||
-        (declaration !== undefined &&
-          (ts.isPropertyAssignment(declaration) || ts.isPropertyDeclaration(declaration)) &&
-          declaration.initializer !== undefined &&
-          plainObject(declaration.initializer, checker, 0));
+        (initializer !== undefined &&
+          (ts.isObjectLiteralExpression(initializer) ||
+            ts.isArrayLiteralExpression(initializer) ||
+            ts.isNewExpression(initializer)) &&
+          plainObject(initializer, checker, 0));
       current = parent;
       continue;
     }
@@ -12068,6 +12122,10 @@ function projectValueCalledThroughParameter(node: Invocation, body: ts.Node, ctx
     if (length === undefined) exact = false;
     else position += length;
 
+    // Evaluating the argument may run project code itself (`check(svc.price)` with `price` a getter), whatever the
+    // value it gives.
+    if (memberReadsMayRun(value, ctx)) return true;
+
     // A primitive (`const two = 2`) has only the methods of the standard library, which run no project code.
     if ((!spread && builtinValue(value, checker)) || !mayBeProjectValue(value, ctx, new Set())) return false;
 
@@ -12075,7 +12133,7 @@ function projectValueCalledThroughParameter(node: Invocation, body: ts.Node, ctx
     if (spread && !ts.isArrayLiteralExpression(constArrayLiteral(value))) return true;
     const given = checker.getTypeAtLocation(value);
     // A member read of it is plain only when it is shown to be a plain object, never a Proxy.
-    const readable = !spread && plainObject(value, checker, 0);
+    const readable = !spread && plainObject(value, checker, 0) && descriptorsFixed(value, ctx);
 
     // A spread hands its elements, never the list itself.
     return (
@@ -12090,6 +12148,158 @@ function projectValueCalledThroughParameter(node: Invocation, body: ts.Node, ctx
     );
   });
 }
+
+/**
+ * Whether evaluating an expression reads a member that may run project code: a member of a value that may be project
+ * code, unless the read is shown to be a plain data read (see `plainMemberRead`). Calls are not counted here (a
+ * method read to be called is part of the call), nor what functions written in it do.
+ */
+function memberReadsMayRun(expression: ts.Expression, ctx: Ctx): boolean {
+  const visit = (node: ts.Node): boolean => {
+    if (ts.isFunctionLike(node) || ts.isClassLike(node)) return false;
+
+    if (
+      (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) &&
+      !(ts.isCallExpression(node.parent) && skipParens(node.parent.expression) === node) &&
+      mayBeProjectValue(node.expression, ctx, new Set()) &&
+      !plainMemberRead(node, ctx)
+    )
+      return true;
+
+    return ts.forEachChild(node, visit) ?? false;
+  };
+
+  return visit(expression);
+}
+
+/**
+ * Whether a member read is a plain data read: of a module namespace or an enum, or of a declared data property (not an
+ * accessor) of a value shown to be a plain object whose properties nothing can redefine (see `descriptorsFixed`).
+ */
+function plainMemberRead(
+  access: ts.PropertyAccessExpression | ts.ElementAccessExpression,
+  ctx: Ctx,
+): boolean {
+  const { checker } = ctx;
+  const receiver = skipValueWrappers(access.expression);
+  let holder = ts.isIdentifier(receiver) ? checker.getSymbolAtLocation(receiver) : undefined;
+
+  try {
+    if (holder && holder.flags & ts.SymbolFlags.Alias) holder = checker.getAliasedSymbol(holder);
+  } catch {
+    return false;
+  }
+
+  // `project.svc` with `project` a namespace import, `Alg.RS256` with `Alg` an enum: no code runs.
+  if (holder && holder.flags & (ts.SymbolFlags.ValueModule | ts.SymbolFlags.Enum)) return true;
+  const key = ts.isPropertyAccessExpression(access) ? access.name : access.argumentExpression;
+  const property = checker.getSymbolAtLocation(key);
+
+  return (
+    property !== undefined &&
+    !(property.flags & ts.SymbolFlags.Accessor) &&
+    (property.declarations ?? []).length > 0 &&
+    (property.declarations ?? []).every(
+      (declaration) =>
+        ts.isPropertyAssignment(declaration) ||
+        ts.isShorthandPropertyAssignment(declaration) ||
+        ts.isPropertyDeclaration(declaration),
+    ) &&
+    plainObject(receiver, checker, 0) &&
+    descriptorsFixed(receiver, ctx)
+  );
+}
+
+/**
+ * Whether nothing can redefine the properties of a value or replace its prototype, so that its declared data properties
+ * stay data properties: an object written inline, or a `const` of a test file holding one, in a file that defines no
+ * property (`Object.defineProperty`, `__defineGetter__`, `setPrototypeOf`) and through which it never escapes (only
+ * its members are used, or it is handed to local functions). A value declared in project code may be redefined there
+ * or by anyone it is handed to, so it never is.
+ */
+function descriptorsFixed(expression: ts.Expression, ctx: Ctx): boolean {
+  const { checker } = ctx;
+  let value = skipValueWrappers(expression);
+
+  while (ts.isPropertyAccessExpression(value) || ts.isElementAccessExpression(value))
+    value = skipValueWrappers(value.expression);
+
+  if (ts.isObjectLiteralExpression(value) || ts.isArrayLiteralExpression(value) || ts.isNewExpression(value))
+    return !DESCRIPTOR_TEXT.test(value.getSourceFile().text);
+
+  if (!ts.isIdentifier(value)) return false;
+  let symbol = checker.getSymbolAtLocation(value);
+
+  try {
+    if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+  } catch {
+    return false;
+  }
+  const declaration = symbol?.valueDeclaration;
+
+  if (!symbol || !declaration || !ts.isVariableDeclaration(declaration) || !ts.isIdentifier(declaration.name))
+    return false;
+  const source = declaration.getSourceFile();
+  const fileName = path.resolve(source.fileName);
+
+  if (
+    ctx.projectSet.has(fileName) ||
+    source.isDeclarationFile ||
+    fileName.split(path.sep).includes('node_modules') ||
+    (ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) === 0 ||
+    DESCRIPTOR_TEXT.test(source.text)
+  )
+    return false;
+  const name = declaration.name;
+
+  return descendants(source).every((node) => {
+    if (!ts.isIdentifier(node) || node === name || node.text !== name.text) return true;
+
+    if (
+      (ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
+        ? checker.getShorthandAssignmentValueSymbol(node.parent)
+        : checker.getSymbolAtLocation(node)) !== symbol
+    )
+      return true;
+    let use: ts.Node = node;
+
+    while (valueWrapper(use.parent)) use = use.parent;
+    const parent = use.parent;
+
+    // Its members read, written or called.
+    if (
+      (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) &&
+      parent.expression === use
+    )
+      return true;
+
+    // Handed to a function of the test files, which may only use it as above or hand it on (judged where it does).
+    if (ts.isCallExpression(parent) && parent.arguments.some((argument) => argument === use)) {
+      const callee = skipParens(parent.expression);
+      const target = ts.isIdentifier(callee)
+        ? checker.getSymbolAtLocation(callee)?.valueDeclaration
+        : undefined;
+      const fn =
+        target && ts.isVariableDeclaration(target) && target.initializer
+          ? skipValueWrappers(target.initializer)
+          : target;
+
+      return (
+        fn !== undefined &&
+        isFunctionLike(fn) &&
+        !ctx.projectSet.has(path.resolve(fn.getSourceFile().fileName)) &&
+        !fn.getSourceFile().isDeclarationFile &&
+        !DESCRIPTOR_TEXT.test(fn.getSourceFile().text)
+      );
+    }
+
+    return false;
+  });
+}
+
+/** Text of a file that may define or redefine properties, or replace a prototype. */
+const DESCRIPTOR_TEXT =
+  /\b(?:defineProperty|defineProperties|__defineGetter__|__defineSetter__|setPrototypeOf|__proto__)\b/;
 
 /**
  * Whether a value is shown to be a plain object, whose member reads run no trap: an object or array literal, `new` of a class
@@ -12443,6 +12653,16 @@ function identifierMayBeProject(identifier: ts.Identifier, ctx: Ctx, seen: Set<t
       const constant =
         ts.isVariableDeclarationList(declaration.parent) &&
         (declaration.parent.flags & ts.NodeFlags.Const) !== 0;
+
+      // `for (const tc of cases)`: an element of what is iterated, which is project code only if that may be.
+      const loop = declaration.parent.parent;
+
+      if (
+        ts.isForOfStatement(loop) &&
+        loop.initializer === declaration.parent &&
+        (constant || neverReassigned(declaration, checker))
+      )
+        return mayBeProjectValue(loop.expression, ctx, seen);
 
       if (!declaration.initializer || !(constant || neverReassigned(declaration, checker))) return true;
 
