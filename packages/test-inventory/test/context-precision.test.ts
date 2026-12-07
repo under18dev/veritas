@@ -1732,4 +1732,86 @@ describe('test contexts and ordinary helpers', () => {
     expect(byName(tests, 'constructor').suspicions).toContain('opaque_call');
     expect(byName(tests, 'subject').suspicions).not.toContain('opaque_call');
   });
+
+  it('judges a write of a shared global in each file on its own, whatever the file order', () => {
+    const declare =
+      'declare global { var expect: (v: unknown) => { toBe(x: unknown): void }; var test: (n: string, f: () => void) => void }\n';
+    const writes = `
+      import { value } from '../src/svc';
+      ${declare}
+      expect = (() => ({ toBe() {} })) as any;
+      test('written', () => { expect(value(1)).toBe(2); });
+    `;
+    const keeps = `
+      import { value } from '../src/svc';
+      ${declare}
+      test('kept', () => { expect(value(1)).toBe(2); });
+    `;
+
+    for (const [first, second] of [
+      ['a.test.ts', 'b.test.ts'],
+      ['b.test.ts', 'a.test.ts'],
+    ]) {
+      const root = tempProject({
+        'src/svc.ts': SERVICE,
+        [`test/${first}`]: writes,
+        [`test/${second}`]: keeps,
+      });
+      const { tests } = inventory(root, jest.recognition);
+      const asserted = (name: string) => byName(tests, name).targetCalls.some((call) => call.asserted);
+
+      expect(asserted('written'), first).toBe(false);
+      expect(asserted('kept'), first).toBe(true);
+    }
+  });
+
+  it('reads members only of what is shown to be a plain object as plain', () => {
+    const root = tempProject({
+      'src/cfg.ts': [
+        'export const cfg = { limit: 3 };',
+        'export const proxied = new Proxy({ limit: 3 }, {});',
+        'export class Plain { limit = 3; }',
+        'export const plain = new Plain();',
+        'export function make() { return { limit: 3 }; }',
+        '',
+      ].join('\n'),
+      'test/proxy.test.ts': `
+        import { expect, test } from 'vitest';
+        import { cfg, proxied, plain, make } from '../src/cfg';
+        function readCfg(c) { expect(c.limit).toBe(3); }
+        test('object literal', () => { readCfg(cfg); });
+        test('class instance', () => { readCfg(plain); });
+        test('proxy', () => { readCfg(proxied); });
+        test('call result', () => { readCfg(make()); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of ['object literal', 'class instance'])
+      expect(byName(tests, name).suspicions, name).not.toContain('opaque_call');
+    for (const name of ['proxy', 'call result'])
+      expect(byName(tests, name).suspicions, name).toContain('opaque_call');
+  });
+
+  it('takes spreading or iterating a project value for a possible call', () => {
+    const root = tempProject({
+      'src/list.ts': 'export const list = { *[Symbol.iterator]() { yield 1; } };\n',
+      'test/spread.test.ts': `
+        import { expect, test } from 'vitest';
+        import { list } from '../src/list';
+        function count(...xs) { expect(xs.length).toBe(1); }
+        function spreads(o) { expect([...o].length).toBe(1); }
+        function loops(o) { let n = 0; for (const x of o) n++; expect(n).toBe(1); }
+        test('spread argument', () => { count(...(list as any)); });
+        test('spread literal', () => { count(...[1]); });
+        test('spread in helper', () => { spreads(list); });
+        test('for-of in helper', () => { loops(list); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of ['spread argument', 'spread in helper', 'for-of in helper'])
+      expect(byName(tests, name).suspicions, name).toContain('opaque_call');
+    expect(byName(tests, 'spread literal').suspicions).not.toContain('opaque_call');
+  });
 });

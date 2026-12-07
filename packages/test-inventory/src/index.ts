@@ -11071,7 +11071,8 @@ function bindingFixed(name: ts.Identifier, checker: ts.TypeChecker): boolean {
   return symbol !== undefined && !symbolWritten(symbol, name.getSourceFile(), checker);
 }
 
-const writtenSymbols = new WeakMap<ts.Symbol, boolean>();
+/** Per file: a global (`declare global { var expect }`) is written or not in each file on its own. */
+const writtenSymbols = new WeakMap<ts.SourceFile, WeakMap<ts.Symbol, boolean>>();
 
 /**
  * Whether the name a global or a binding is read through is written anywhere in its file (`expect = fake`,
@@ -11105,7 +11106,13 @@ const writtenGlobals = new WeakMap<ts.SourceFile, Set<string>>();
 
 /** Whether a file writes a variable anywhere (see `neverReassigned` for the forms). */
 function symbolWritten(symbol: ts.Symbol, source: ts.SourceFile, checker: ts.TypeChecker): boolean {
-  const cached = writtenSymbols.get(symbol);
+  let perFile = writtenSymbols.get(source);
+
+  if (perFile === undefined) {
+    perFile = new WeakMap();
+    writtenSymbols.set(source, perFile);
+  }
+  const cached = perFile.get(symbol);
 
   if (cached !== undefined) return cached;
   /** Whether a literal (or a name in one) is the target of a destructuring assignment or a `for…in/of` head. */
@@ -11184,7 +11191,7 @@ function symbolWritten(symbol: ts.Symbol, source: ts.SourceFile, checker: ts.Typ
     return resolved === symbol && assigned(node);
   });
 
-  writtenSymbols.set(symbol, written);
+  perFile.set(symbol, written);
 
   return written;
 }
@@ -11821,7 +11828,12 @@ function identityAssertion(call: ts.CallExpression): boolean {
  * it to any other call, including an assertion that runs what it is given (`assert.throws(o)`) or calls it as a
  * validator (`assert.throws(fn, o)`).
  */
-function plainParameterUse(reference: ts.Identifier, given: ts.Type, checker: ts.TypeChecker): boolean {
+function plainParameterUse(
+  reference: ts.Identifier,
+  given: ts.Type,
+  checker: ts.TypeChecker,
+  readable: boolean,
+): boolean {
   let current: ts.Node = reference;
   // The type of what `current` holds, as the call hands it: a member read is a plain read of a data property of it.
   let type: ts.Type | undefined = given;
@@ -11834,13 +11846,16 @@ function plainParameterUse(reference: ts.Identifier, given: ts.Type, checker: ts
 
     // `c.limit` with `limit` a data property of what the call hands (not a getter, which may run project code): the
     // value read is judged where it goes. A computed member (`c[key]`), a getter or an unknown type may run code.
+    // Only on what is shown to be a plain object (`readable`): a Proxy's `get` trap runs on any read.
     if (
       (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) &&
       parent.expression === current
     ) {
       const name = memberName(parent);
       const property =
-        name !== undefined && type !== undefined ? checker.getPropertyOfType(type, name) : undefined;
+        name !== undefined && type !== undefined && readable
+          ? checker.getPropertyOfType(type, name)
+          : undefined;
 
       if (
         property === undefined ||
@@ -11988,7 +12003,7 @@ function projectValueCalledThroughParameter(node: Invocation, body: ts.Node, ctx
   const { checker } = ctx;
   const nodes = descendants(fn);
   const readsArguments = nodes.some((each) => ts.isIdentifier(each) && each.text === 'arguments');
-  const mayRun = (parameter: ts.ParameterDeclaration, given: ts.Type): boolean => {
+  const mayRun = (parameter: ts.ParameterDeclaration, given: ts.Type, readable: boolean): boolean => {
     const name = parameter.name;
 
     if (!ts.isIdentifier(name)) return true;
@@ -12004,7 +12019,9 @@ function projectValueCalledThroughParameter(node: Invocation, body: ts.Node, ctx
           ? checker.getShorthandAssignmentValueSymbol(parent)
           : checker.getSymbolAtLocation(each);
 
-      return referenced === symbol && !inTypePosition(each) && !plainParameterUse(each, given, checker);
+      return (
+        referenced === symbol && !inTypePosition(each) && !plainParameterUse(each, given, checker, readable)
+      );
     });
   };
   const last = fn.parameters[fn.parameters.length - 1];
@@ -12036,7 +12053,11 @@ function projectValueCalledThroughParameter(node: Invocation, body: ts.Node, ctx
     // A primitive (`const two = 2`) has only the methods of the standard library, which run no project code.
     if ((!spread && builtinValue(value, checker)) || !mayBeProjectValue(value, ctx, new Set())) return false;
 
+    // Spreading anything but an array literal runs its iterator (`check(...svc)`), which may be project code.
+    if (spread && !ts.isArrayLiteralExpression(constArrayLiteral(value))) return true;
     const given = checker.getTypeAtLocation(value);
+    // A member read of it is plain only when it is shown to be a plain object, never a Proxy.
+    const readable = !spread && plainObject(value, checker, 0);
 
     // A spread hands its elements, never the list itself.
     return (
@@ -12045,10 +12066,87 @@ function projectValueCalledThroughParameter(node: Invocation, body: ts.Node, ctx
         mayRun(
           parameter,
           spread ? (checker.getIndexTypeOfType(given, ts.IndexKind.Number) ?? checker.getAnyType()) : given,
+          readable,
         ),
       )
     );
   });
+}
+
+/**
+ * Whether a value is shown to be a plain object, whose member reads run no trap: an object or array literal, `new` of a class
+ * other than `Proxy`, or a `const` (also imported, or a member of an object literal) holding one.
+ */
+function plainObject(expression: ts.Expression, checker: ts.TypeChecker, depth: number): boolean {
+  const value = skipValueWrappers(expression);
+
+  if (depth > ALIAS_DEPTH) return false;
+
+  if (ts.isObjectLiteralExpression(value) || ts.isArrayLiteralExpression(value)) return true;
+
+  if (ts.isNewExpression(value)) {
+    const callee = skipValueWrappers(value.expression);
+
+    return ts.isIdentifier(callee) && callee.text !== 'Proxy' && proxyFree(callee, checker);
+  }
+  const named = ts.isPropertyAccessExpression(value)
+    ? value.name
+    : ts.isIdentifier(value)
+      ? value
+      : undefined;
+
+  if (named === undefined) return false;
+  let symbol = checker.getSymbolAtLocation(named);
+
+  try {
+    if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+  } catch {
+    return false;
+  }
+  const declaration = symbol?.valueDeclaration;
+
+  if (declaration && ts.isPropertyAssignment(declaration))
+    return plainObject(declaration.initializer, checker, depth + 1);
+
+  return (
+    declaration !== undefined &&
+    ts.isVariableDeclaration(declaration) &&
+    (ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) !== 0 &&
+    declaration.initializer !== undefined &&
+    plainObject(declaration.initializer, checker, depth + 1)
+  );
+}
+
+/**
+ * Whether a class named in `new` is declared as a class (not the global `Proxy` under another name) whose constructors
+ * return nothing (`return new Proxy(this, …)` would replace the instance) and that extends no other class.
+ */
+function proxyFree(callee: ts.Identifier, checker: ts.TypeChecker): boolean {
+  let symbol = checker.getSymbolAtLocation(callee);
+
+  try {
+    if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+  } catch {
+    return false;
+  }
+
+  const declarations = symbol?.declarations ?? [];
+
+  return (
+    declarations.length > 0 &&
+    declarations.every(
+      (declaration) =>
+        ts.isClassDeclaration(declaration) &&
+        // A base class may return anything from its constructor.
+        !declaration.heritageClauses?.some((clause) => clause.token === ts.SyntaxKind.ExtendsKeyword) &&
+        !descendants(declaration).some(
+          (node) =>
+            ts.isReturnStatement(node) &&
+            node.expression !== undefined &&
+            ts.findAncestor(node, (each) => ts.isFunctionLike(each))?.kind === ts.SyntaxKind.Constructor,
+        ),
+    )
+  );
 }
 
 /** How many values a spread expands to: a tuple without optional or rest elements, or a `const` array literal of plain elements. */
