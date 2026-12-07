@@ -3915,6 +3915,11 @@ function callInfo(node: Invocation, ctx: Ctx): CallInfo {
         ...run.map((symbol) => ({ symbol, ownArgs: false, assertedInside: true, flowsToResult: true })),
       ],
     };
+
+  // `expect(x)` with `expect` imported from a local module not shown to re-export the runner's: it may assert, or not.
+  // Unknown, never "no assertion".
+  if (ts.isCallExpression(node) && unknownAssertionBinding(node))
+    info = { ...info, opaque: true, assertionsUnknown: true };
   ctx.callInfo.set(node, info);
 
   return info;
@@ -11142,8 +11147,12 @@ function nameRebound(identifier: ts.Identifier): boolean {
     writtenGlobals.set(source, names);
   }
 
-  // Written through the global object (or under a name not read): may be any global.
-  if (names.global.has(identifier.text) || names.global.has(COMPUTED_MEMBER)) return true;
+  // Written through the global object (or under a name not read): may be any global. Only a name that is a global
+  // (declared ambiently, or not at all) reads it; an import or a local is its own binding.
+  const global =
+    !symbol || (symbol.declarations ?? []).every((declaration) => ambientDeclaration(declaration));
+
+  if (global && (names.global.has(identifier.text) || names.global.has(COMPUTED_MEMBER))) return true;
 
   if (symbol && runnerChecker) return symbolWritten(symbol, source, runnerChecker);
 
@@ -15341,7 +15350,11 @@ function isExpectCall(node: ts.CallExpression): boolean {
 
   // The runner's global or import of that name; a local of the same name (`const expect = fake`, a parameter, a
   // `catch` binding) is not.
-  if ((runner.expect.has(root.text) || runner.typeLevel.has(root.text)) && !localBinding(root)) return true;
+  if (
+    (runner.expect.has(root.text) || runner.typeLevel.has(root.text)) &&
+    assertionBinding(root) === 'runner'
+  )
+    return true;
 
   // `expect` destructured from the test context under another name (`(row, { expect: check }) => check(x)`).
   const destructured = runnerChecker ? contextMemberPath(root, runnerChecker) : undefined;
@@ -15350,27 +15363,144 @@ function isExpectCall(node: ts.CallExpression): boolean {
 }
 
 /**
- * Whether a name stands for something the file declares itself: a variable, parameter, `catch` binding, destructured
- * name, function or class, or an import of a local module. A global (declared ambiently, or not at all) or an import
- * of a package (`import { expect } from 'vitest'`) is not.
+ * What a name an assertion is called through stands for. `runner`: a global (declared ambiently, or not at all), an
+ * import of a package (`import { expect } from 'vitest'`), or a local module's re-export of one (`export { expect }
+ * from 'vitest'`, `export * from 'vitest'`, `import { expect } from 'vitest'; export { expect }`). `local`: something
+ * the file declares itself (a variable, parameter, `catch` binding, destructured name, function or class), which is not
+ * the runner's. `unknown`: an import of a local module that is not shown to re-export a package's.
  */
-function localBinding(identifier: ts.Identifier): boolean {
+function assertionBinding(identifier: ts.Identifier): 'runner' | 'local' | 'unknown' {
   const declarations = runnerChecker?.getSymbolAtLocation(identifier)?.declarations ?? [];
+  let unknown = false;
 
-  return declarations.some((declaration) => {
-    if (ambientDeclaration(declaration)) return false;
+  for (const declaration of declarations) {
+    if (ambientDeclaration(declaration)) continue;
 
     if (
-      ts.isImportSpecifier(declaration) ||
-      ts.isImportClause(declaration) ||
-      ts.isNamespaceImport(declaration)
-    ) {
-      const from = ts.findAncestor(declaration, ts.isImportDeclaration);
+      !ts.isImportSpecifier(declaration) &&
+      !ts.isImportClause(declaration) &&
+      !ts.isNamespaceImport(declaration)
+    )
+      return 'local';
+    const from = ts.findAncestor(declaration, ts.isImportDeclaration);
 
-      return !from || !ts.isStringLiteral(from.moduleSpecifier) || /^[./]/.test(from.moduleSpecifier.text);
+    if (!from || !ts.isStringLiteral(from.moduleSpecifier)) {
+      unknown = true;
+      continue;
     }
 
-    return true;
+    if (!/^[./]/.test(from.moduleSpecifier.text)) continue;
+    const name = ts.isImportSpecifier(declaration)
+      ? (declaration.propertyName ?? declaration.name).text
+      : ts.isImportClause(declaration)
+        ? 'default'
+        : undefined;
+
+    if (name === undefined || !reexportsPackage(moduleFile(from.moduleSpecifier), name, 0)) unknown = true;
+  }
+
+  return unknown ? 'unknown' : 'runner';
+}
+
+/**
+ * Whether a call goes through an assertion name (the runner's `expect`, a type-level check, an assertion object) that
+ * is imported from a local module not shown to re-export the runner's (see `assertionBinding`).
+ */
+function unknownAssertionBinding(call: ts.CallExpression): boolean {
+  const root = rootIdentifierNode(call.expression);
+
+  if (root === undefined) return false;
+  const named =
+    runner.expect.has(root.text) ||
+    runner.typeLevel.has(root.text) ||
+    (ts.isPropertyAccessExpression(call.expression) &&
+      runner.assertObjects.has(call.expression.expression.getText()));
+
+  return named && assertionBinding(root) === 'unknown';
+}
+
+/** The source file a module specifier resolves to, if the program has it. */
+function moduleFile(specifier: ts.Expression): ts.SourceFile | undefined {
+  const declaration = runnerChecker?.getSymbolAtLocation(specifier)?.valueDeclaration;
+
+  return declaration && ts.isSourceFile(declaration) ? declaration : undefined;
+}
+
+/**
+ * Whether a module exports `name` as a package's export: re-exported from a package by name or with `export *`, or
+ * imported from one and exported, through any depth of local modules. A name it declares itself is not.
+ */
+function reexportsPackage(source: ts.SourceFile | undefined, name: string, depth: number): boolean {
+  if (source === undefined || depth > ALIAS_DEPTH) return false;
+  const fromPackage = (specifier: ts.Expression | undefined) =>
+    specifier !== undefined && ts.isStringLiteral(specifier) && !/^[./]/.test(specifier.text);
+  let star = false;
+
+  for (const statement of source.statements) {
+    if (!ts.isExportDeclaration(statement) || statement.isTypeOnly) continue;
+    const specifier = statement.moduleSpecifier;
+    const clause = statement.exportClause;
+
+    // `export * from 'vitest'` (or from a local module that re-exports it).
+    if (clause === undefined) {
+      if (fromPackage(specifier) || (specifier && reexportsPackage(moduleFile(specifier), name, depth + 1)))
+        star = true;
+      continue;
+    }
+
+    if (!ts.isNamedExports(clause)) continue;
+    const element = clause.elements.find((each) => each.name.text === name && !each.isTypeOnly);
+
+    if (element === undefined) continue;
+    const local = (element.propertyName ?? element.name).text;
+
+    // `export { expect } from 'vitest'`, or from a local module.
+    if (specifier !== undefined)
+      return fromPackage(specifier) || reexportsPackage(moduleFile(specifier), local, depth + 1);
+
+    // `import { expect } from 'vitest'; export { expect }`.
+    for (const other of source.statements) {
+      if (!ts.isImportDeclaration(other) || !other.importClause || other.importClause.isTypeOnly) continue;
+      const bindings = other.importClause.namedBindings;
+      const imported =
+        bindings && ts.isNamedImports(bindings)
+          ? bindings.elements.find((each) => each.name.text === local && !each.isTypeOnly)
+          : undefined;
+
+      if (imported === undefined) continue;
+      const original = (imported.propertyName ?? imported.name).text;
+
+      return (
+        fromPackage(other.moduleSpecifier) ||
+        reexportsPackage(moduleFile(other.moduleSpecifier), original, depth + 1)
+      );
+    }
+
+    return false;
+  }
+
+  // Through `export *` only when the module declares no export of that name itself.
+  return star && !declaresExport(source, name);
+}
+
+/** Whether a module declares an export of that name itself (`export const expect = …`, `export function expect`). */
+function declaresExport(source: ts.SourceFile, name: string): boolean {
+  return source.statements.some((statement) => {
+    const exported =
+      ts.canHaveModifiers(statement) &&
+      (ts.getModifiers(statement) ?? []).some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword);
+
+    if (!exported) return false;
+
+    if (ts.isVariableStatement(statement))
+      return statement.declarationList.declarations.some(
+        (declaration) => ts.isIdentifier(declaration.name) && declaration.name.text === name,
+      );
+
+    return (
+      (ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) &&
+      statement.name?.text === name
+    );
   });
 }
 
@@ -15386,7 +15516,7 @@ function isAssertCall(node: ts.CallExpression): boolean {
     // Not through a local of the name (`const assert = fake`), nor one written anywhere.
     if (
       runner.assertObjects.has(node.expression.expression.getText()) &&
-      !(holder && (localBinding(holder) || nameRebound(holder)))
+      !(holder && (assertionBinding(holder) !== 'runner' || nameRebound(holder)))
     )
       return true;
 

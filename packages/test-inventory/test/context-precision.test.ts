@@ -2116,4 +2116,75 @@ describe('test contexts and ordinary helpers', () => {
     for (const name of ['read after a hook', 'read after module code'])
       expect(byName(tests, name).suspicions, name).toContain('opaque_call');
   });
+
+  it("credits the runner's expect re-exported from a local module, and leaves an unknown one inconclusive", () => {
+    const body = "test('x', () => { expect(value(1)).toBe(2); });";
+    const file = (from: string) =>
+      `import { test } from 'vitest';\nimport { expect } from '${from}';\nimport { value } from '../src/svc';\n${body}`;
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/named.ts': "export { expect } from 'vitest';\n",
+      'test/star.ts': "export * from 'vitest';\n",
+      'test/nested.ts': "export * from './named';\n",
+      'test/imported.ts': "import { expect } from 'vitest';\nexport { expect };\n",
+      'test/fixtures.ts':
+        "import { test as base } from 'vitest';\nexport const test = base.extend({ n: async ({}, use) => use(1) });\nexport { expect } from 'vitest';\n",
+      'test/fake.ts': 'export const expect = (v: unknown) => ({ toBe(x: unknown) {} });\n',
+      'test/named.test.ts': file('./named'),
+      'test/star.test.ts': file('./star'),
+      'test/nested.test.ts': file('./nested'),
+      'test/imported.test.ts': file('./imported'),
+      'test/fixtures.test.ts': file('./fixtures.js'),
+      'test/fake.test.ts': file('./fake'),
+    });
+    const { tests } = inventory(root, vitest.recognition);
+    const inFile = (name: string) => {
+      const found = tests.find((each) => each.file === `test/${name}.test.ts`);
+
+      if (!found) throw new Error(`missing test in ${name}`);
+
+      return found;
+    };
+
+    for (const name of ['named', 'star', 'nested', 'imported', 'fixtures']) {
+      const found = inFile(name);
+      expect(
+        found.targetCalls.some((call) => call.asserted),
+        name,
+      ).toBe(true);
+      expect(found.suspicions, name).not.toContain('no_assertion');
+    }
+    // Not shown to be the runner's: it may assert or not.
+    const fake = inFile('fake');
+    expect(fake.suspicions).toContain('opaque_call');
+    expect(fake.suspicions).not.toContain('no_assertion');
+  });
+
+  it('checks writes through the global object only for a name that is a global', () => {
+    const declare =
+      'declare global { var expect: (v: unknown) => { toBe(x: unknown): void }; var test: (n: string, f: () => void) => void }\n';
+    const vitestRoot = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/imported.test.ts': `
+        import { expect, test } from 'vitest';
+        import { value } from '../src/svc';
+        (globalThis as any).expect = () => ({ toBe() {} });
+        test('imported', () => { expect(value(1)).toBe(2); });
+      `,
+    });
+    const jestRoot = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/global.test.ts': `
+        import { value } from '../src/svc';
+        ${declare}
+        (globalThis as any).expect = () => ({ toBe() {} });
+        test('global', () => { expect(value(1)).toBe(2); });
+      `,
+    });
+    const asserted = (tests: ReturnType<typeof inventory>['tests'], name: string) =>
+      byName(tests, name).targetCalls.some((call) => call.asserted);
+
+    expect(asserted(inventory(vitestRoot, vitest.recognition).tests, 'imported')).toBe(true);
+    expect(asserted(inventory(jestRoot, jest.recognition).tests, 'global')).toBe(false);
+  });
 });
