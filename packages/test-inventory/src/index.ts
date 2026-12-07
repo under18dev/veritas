@@ -15373,15 +15373,33 @@ function assertionBinding(identifier: ts.Identifier): 'runner' | 'local' | 'unkn
   const declarations = runnerChecker?.getSymbolAtLocation(identifier)?.declarations ?? [];
   let unknown = false;
 
+  const source = identifier.getSourceFile();
+
   for (const declaration of declarations) {
     if (ambientDeclaration(declaration)) continue;
+    const file = declaration.getSourceFile();
+
+    // A script's top-level declaration in another file (a JavaScript file without imports or exports shares the
+    // global scope in TypeScript's view): each test file runs in its own realm, so another test file's does not reach
+    // this one. One this file imports or requires may: not known.
+    if (file !== source) {
+      if (loadedBy(source, file)) unknown = true;
+      continue;
+    }
 
     if (
       !ts.isImportSpecifier(declaration) &&
       !ts.isImportClause(declaration) &&
       !ts.isNamespaceImport(declaration)
-    )
-      return 'local';
+    ) {
+      // `const { expect } = require('@jest/globals')`, `const expect = require('chai').expect`: as the same import.
+      const required = requiredBinding(declaration);
+
+      if (required === undefined) return 'local';
+
+      if (required === 'unknown') unknown = true;
+      continue;
+    }
     const from = ts.findAncestor(declaration, ts.isImportDeclaration);
 
     if (!from || !ts.isStringLiteral(from.moduleSpecifier)) {
@@ -15417,6 +15435,73 @@ function unknownAssertionBinding(call: ts.CallExpression): boolean {
       runner.assertObjects.has(call.expression.expression.getText()));
 
   return named && assertionBinding(root) === 'unknown';
+}
+
+/**
+ * What a `const` bound to a `require` stands for (`const expect = require('chai').expect`, `const { expect } =
+ * require('@jest/globals')`): `runner` for a package's, as its import would be; `unknown` for a local module's not shown
+ * to re-export a package's; undefined when it is not bound to a `require`.
+ */
+function requiredBinding(declaration: ts.Declaration): 'runner' | 'unknown' | undefined {
+  const declared = ts.getNameOfDeclaration(declaration);
+  const bound = declared && ts.isIdentifier(declared) ? declared : undefined;
+  let holder: ts.Node = declaration;
+  let name: string | undefined;
+
+  // `{ expect }` or `{ expect: e }` in a destructuring: the member taken.
+  while (ts.isBindingElement(holder)) {
+    if (holder.dotDotDotToken || !ts.isObjectBindingPattern(holder.parent)) return undefined;
+    const key = holder.propertyName ?? holder.name;
+
+    if (name === undefined) name = ts.isIdentifier(key) || ts.isStringLiteralLike(key) ? key.text : undefined;
+    holder = holder.parent.parent;
+  }
+
+  if (
+    !ts.isVariableDeclaration(holder) ||
+    holder.initializer === undefined ||
+    !(
+      ts.getCombinedNodeFlags(holder) & ts.NodeFlags.Const ||
+      // A `var` or `let` that nothing writes again (`var expect = require('chai').expect`).
+      (runnerChecker !== undefined && bound !== undefined && bindingFixed(bound, runnerChecker))
+    )
+  )
+    return undefined;
+  const loaded = requiredModule(holder.initializer);
+
+  if (loaded === undefined) return undefined;
+
+  if (!/^[./]/.test(loaded)) return 'runner';
+  // `require('./setup').expect`: the member read.
+  const value = skipValueWrappers(holder.initializer);
+
+  if (name === undefined && (ts.isPropertyAccessExpression(value) || ts.isElementAccessExpression(value)))
+    name = memberName(value);
+  let call: ts.Expression = value;
+
+  while (ts.isPropertyAccessExpression(call) || ts.isElementAccessExpression(call))
+    call = skipValueWrappers(call.expression);
+  const specifier = ts.isCallExpression(call) ? call.arguments[0] : undefined;
+
+  return name !== undefined && specifier !== undefined && reexportsPackage(moduleFile(specifier), name, 0)
+    ? 'runner'
+    : 'unknown';
+}
+
+/** Whether a file imports or requires another (directly), so that its code runs in the same realm. */
+function loadedBy(source: ts.SourceFile, file: ts.SourceFile): boolean {
+  return descendants(source).some((node) => {
+    const specifier =
+      ts.isImportDeclaration(node) || ts.isExportDeclaration(node)
+        ? node.moduleSpecifier
+        : ts.isCallExpression(node) &&
+            node.arguments.length === 1 &&
+            ts.isStringLiteralLike(node.arguments[0] as ts.Expression)
+          ? node.arguments[0]
+          : undefined;
+
+    return specifier !== undefined && moduleFile(specifier) === file;
+  });
 }
 
 /** The source file a module specifier resolves to, if the program has it. */

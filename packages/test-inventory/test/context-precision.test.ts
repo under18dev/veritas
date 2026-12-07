@@ -1985,15 +1985,18 @@ describe('test contexts and ordinary helpers', () => {
         const localCases = [{ alg: Alg.RS256, hash: 'SHA-256' }];
         const projectCases = [{ hash: 'SHA-256', svc }];
         function check(x) { expect(x).toBe('SHA-256'); }
+        function read(o) { expect(o.hash).toBe('SHA-256'); }
         function look(o) { expect(o.svc.price(1)).toBe(2); }
         for (const tc of localCases) test('local case', () => { check(tc.hash); });
+        for (const tc of localCases) test('local element', () => { read(tc); });
         for (const tc of projectCases) test('project case', () => { look(tc); });
       `,
     });
     const { tests } = inventory(root, vitest.recognition);
 
-    // Reading \`tc.hash\` reads a list of literals: no project code runs.
-    expect(byName(tests, 'local case').suspicions).not.toContain('opaque_call');
+    // \`tc\` is an element of a list of literals: neither reading \`tc.hash\` nor handing \`tc\` on runs project code.
+    for (const name of ['local case', 'local element'])
+      expect(byName(tests, name).suspicions, name).not.toContain('opaque_call');
     expect(byName(tests, 'project case').suspicions).toContain('opaque_call');
   });
 
@@ -2186,5 +2189,51 @@ describe('test contexts and ordinary helpers', () => {
 
     expect(asserted(inventory(vitestRoot, vitest.recognition).tests, 'imported')).toBe(true);
     expect(asserted(inventory(jestRoot, jest.recognition).tests, 'global')).toBe(false);
+  });
+
+  it('reads an expect bound from a require like the same import, and ignores other test files', () => {
+    const root = tempProject({
+      'src/svc.js': 'exports.value = (n) => n + 1;\n',
+      'test/fake.js': 'module.exports = { expect: () => ({ toBe() {} }) };\n',
+      'test/destructured.test.js': `
+        const { expect } = require('@jest/globals');
+        const { value } = require('../src/svc');
+        test('destructured require', () => { expect(value(1)).toBe(2); });
+      `,
+      'test/member.test.js': `
+        const expect = require('chai').expect;
+        const svc = require('../src/svc');
+        test('member require', () => { expect(svc.value(1)).toBe(2); });
+      `,
+      'test/relative.test.js': `
+        const { expect } = require('./fake');
+        const svc = require('../src/svc');
+        test('relative require', () => { expect(svc.value(1)).toBe(2); });
+      `,
+      'test/script-var.test.js': `
+        var expect = function () { return { toBe() {} }; };
+        test('own var', () => { expect(require('../src/svc').value(1)).toBe(2); });
+      `,
+      'test/script-global.test.js': `
+        globalThis.expect = function () { return { toBe() {} }; };
+        test('own global write', () => { expect(require('../src/svc').value(1)).toBe(2); });
+      `,
+      'test/untouched.test.js': `
+        test('untouched', () => { expect(require('../src/svc').value(1)).toBe(2); });
+      `,
+    });
+    const { tests } = inventoryTests({
+      recognition: jest.recognition,
+      root,
+      config: VeritasConfig.parse({ analysis: { testInclude: ['test/*.test.js'] } }),
+    });
+    const asserted = (name: string) => byName(tests, name).targetCalls.some((call) => call.asserted);
+
+    for (const name of ['destructured require', 'member require', 'untouched'])
+      expect(asserted(name), name).toBe(true);
+    for (const name of ['own var', 'own global write']) expect(asserted(name), name).toBe(false);
+    // Not shown to be a package's: it may assert or not.
+    expect(byName(tests, 'relative require').suspicions).toContain('opaque_call');
+    expect(byName(tests, 'relative require').suspicions).not.toContain('no_assertion');
   });
 });
