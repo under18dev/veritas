@@ -11705,6 +11705,14 @@ function assertionReadsProjectSideEffect(
     return true;
   };
 
+  /**
+   * Whether a closure handed on at `call` may write for the analysed test: the call can run for it (not in another
+   * test, a skipped one, or a hook that does not run before it; see `runsForTest`), and, when the test itself makes it,
+   * before an assertion reads what it writes.
+   */
+  const handedForTest = (call: ts.CallExpression, symbol: ts.Symbol): boolean =>
+    runsForTest(call) && (!contains(body, call) || handedBeforeRead(call, symbol));
+
   for (const node of descendants(source)) {
     const target = written(node);
     const symbol = target && checker.getSymbolAtLocation(target);
@@ -11721,14 +11729,13 @@ function assertionReadsProjectSideEffect(
 
       // Handed on by the test itself: only when that can happen before an assertion reads what it writes.
       if (handing !== undefined) {
-        if (!contains(body, handing) || handedBeforeRead(handing, symbol)) return true;
+        if (handedForTest(handing, symbol)) return true;
         continue;
       }
       const name = nameOf(current);
 
       // Handed by name (`svc.run(writer)`): by the test itself, only when that can happen before a read.
-      if (name && handedByName(name, 0, (call) => !contains(body, call) || handedBeforeRead(call, symbol)))
-        return true;
+      if (name && handedByName(name, 0, (call) => handedForTest(call, symbol))) return true;
     }
   }
 

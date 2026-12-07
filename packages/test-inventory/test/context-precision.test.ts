@@ -2071,4 +2071,49 @@ describe('test contexts and ordinary helpers', () => {
     for (const name of ['context assert', 'imported assert'])
       expect(asserted(nodeTests, name), name).toBe(true);
   });
+
+  it('takes a writer handed by name only where that call can run for the test', () => {
+    const app = 'export const svc = { run(fn: () => void) { fn(); } };\n';
+    const root = tempProject({
+      'src/svc.ts': app,
+      'test/skipped.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        let hit = false;
+        const writer = () => { hit = true; };
+        test.skip('unused', () => { svc.run(writer); });
+        test('read after a skipped test', () => { expect(hit).toBe(false); });
+      `,
+      'test/other.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        let hit = false;
+        const writer = () => { hit = true; };
+        test('read before another test', () => { expect(hit).toBe(false); });
+        test('another', () => { svc.run(writer); });
+      `,
+      'test/hook.test.ts': `
+        import { beforeEach, expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        let hit = false;
+        const writer = () => { hit = true; };
+        beforeEach(() => { svc.run(writer); });
+        test('read after a hook', () => { expect(hit).toBe(true); });
+      `,
+      'test/module.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        let hit = false;
+        const writer = () => { hit = true; };
+        svc.run(writer);
+        test('read after module code', () => { expect(hit).toBe(true); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of ['read after a skipped test', 'read before another test'])
+      expect(byName(tests, name).suspicions, name).not.toContain('opaque_call');
+    for (const name of ['read after a hook', 'read after module code'])
+      expect(byName(tests, name).suspicions, name).toContain('opaque_call');
+  });
 });
