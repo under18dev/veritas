@@ -11085,10 +11085,21 @@ function nameRebound(identifier: ts.Identifier): boolean {
 
   if (names === undefined) {
     const found = { plain: new Set<string>(), global: new Set<string>() };
-    const globalObject = (expression: ts.Expression) => {
+    // The global object, also through an alias (`const g = globalThis`).
+    const globalObject = (expression: ts.Expression, depth = 0): boolean => {
       const value = skipValueWrappers(expression);
 
-      return ts.isIdentifier(value) && GLOBAL_OBJECTS.has(value.text);
+      if (!ts.isIdentifier(value) || depth > ALIAS_DEPTH) return false;
+
+      if (GLOBAL_OBJECTS.has(value.text)) return true;
+      const declaration = runnerChecker?.getSymbolAtLocation(value)?.valueDeclaration;
+
+      return (
+        declaration !== undefined &&
+        ts.isVariableDeclaration(declaration) &&
+        declaration.initializer !== undefined &&
+        globalObject(declaration.initializer, depth + 1)
+      );
     };
 
     for (const node of descendants(source)) {
@@ -15321,7 +15332,9 @@ function isExpectCall(node: ts.CallExpression): boolean {
   // `expect = fake` anywhere: it may hold anything.
   if (nameRebound(root)) return false;
 
-  if (runner.expect.has(root.text) || runner.typeLevel.has(root.text)) return true;
+  // The runner's global or import of that name; a local of the same name (`const expect = fake`, a parameter, a
+  // `catch` binding) is not.
+  if ((runner.expect.has(root.text) || runner.typeLevel.has(root.text)) && !localBinding(root)) return true;
 
   // `expect` destructured from the test context under another name (`(row, { expect: check }) => check(x)`).
   const destructured = runnerChecker ? contextMemberPath(root, runnerChecker) : undefined;
@@ -15330,17 +15343,48 @@ function isExpectCall(node: ts.CallExpression): boolean {
 }
 
 /**
+ * Whether a name stands for something the file declares itself: a variable, parameter, `catch` binding, destructured
+ * name, function or class, or an import of a local module. A global (declared ambiently, or not at all) or an import
+ * of a package (`import { expect } from 'vitest'`) is not.
+ */
+function localBinding(identifier: ts.Identifier): boolean {
+  const declarations = runnerChecker?.getSymbolAtLocation(identifier)?.declarations ?? [];
+
+  return declarations.some((declaration) => {
+    if (ambientDeclaration(declaration)) return false;
+
+    if (
+      ts.isImportSpecifier(declaration) ||
+      ts.isImportClause(declaration) ||
+      ts.isNamespaceImport(declaration)
+    ) {
+      const from = ts.findAncestor(declaration, ts.isImportDeclaration);
+
+      return !from || !ts.isStringLiteral(from.moduleSpecifier) || /^[./]/.test(from.moduleSpecifier.text);
+    }
+
+    return true;
+  });
+}
+
+/**
  * `assert.equal(a, b)` on one of the runner's assertion objects, `expect.assertions(n)` on anything, or a call of a
  * name the file imports or requires from one of the runner's assertion modules (`assert(x)`, `strictEqual(a, b)`,
  * `assert.strict.equal(a, b)` with `assert` from `node:assert`).
  */
 function isAssertCall(node: ts.CallExpression): boolean {
-  if (
-    ts.isPropertyAccessExpression(node.expression) &&
-    (runner.assertObjects.has(node.expression.expression.getText()) ||
-      runner.assertionCounts.has(node.expression.name.text))
-  )
-    return true;
+  if (ts.isPropertyAccessExpression(node.expression)) {
+    const holder = rootIdentifierNode(node.expression.expression);
+
+    // Not through a local of the name (`const assert = fake`), nor one written anywhere.
+    if (
+      runner.assertObjects.has(node.expression.expression.getText()) &&
+      !(holder && (localBinding(holder) || nameRebound(holder)))
+    )
+      return true;
+
+    if (runner.assertionCounts.has(node.expression.name.text)) return true;
+  }
   // A call that runs a node:assert function, never one that only reads or binds it (`assert.equal.bind(...)`).
   return nodeAssertName(node) !== undefined;
 }

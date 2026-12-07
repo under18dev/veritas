@@ -1978,20 +1978,97 @@ describe('test contexts and ordinary helpers', () => {
 
   it('takes a loop variable over a list for what the list holds', () => {
     const root = tempProject({
-      'src/svc.ts': SERVICE,
+      'src/svc.ts': `${SERVICE}export enum Alg { RS256 = 'RS256' }\n`,
       'test/loop.test.ts': `
         import { expect, test } from 'vitest';
-        import { svc } from '../src/svc';
-        const plainCases = [{ hash: 'SHA-256' }];
+        import { svc, Alg } from '../src/svc';
+        const localCases = [{ alg: Alg.RS256, hash: 'SHA-256' }];
         const projectCases = [{ hash: 'SHA-256', svc }];
-        function check(o) { expect(String(o)).toBe('x'); }
-        for (const tc of plainCases) test('plain case', () => { check({ h: tc.hash }); });
-        for (const tc of projectCases) test('project case', () => { check(tc); });
+        function check(x) { expect(x).toBe('SHA-256'); }
+        function look(o) { expect(o.svc.price(1)).toBe(2); }
+        for (const tc of localCases) test('local case', () => { check(tc.hash); });
+        for (const tc of projectCases) test('project case', () => { look(tc); });
       `,
     });
     const { tests } = inventory(root, vitest.recognition);
 
-    expect(byName(tests, 'plain case').suspicions).not.toContain('opaque_call');
+    // Reading \`tc.hash\` reads a list of literals: no project code runs.
+    expect(byName(tests, 'local case').suspicions).not.toContain('opaque_call');
     expect(byName(tests, 'project case').suspicions).toContain('opaque_call');
+  });
+
+  it("counts no local binding named like the runner's expect as its assertion", () => {
+    const declare =
+      'declare global { var expect: (v: unknown) => { toBe(x: unknown): void }; var test: (n: string, f: (...a: any[]) => void) => void }\n';
+    const file = (body: string) => `
+      import { value } from '../src/svc';
+      ${declare}
+      const fake: any = () => ({ toBe() {} });
+      ${body}
+    `;
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/var.test.ts': file(
+        "var expect: any = fake;\ntest('module var', () => { expect(value(1)).toBe(2); });",
+      ),
+      'test/param.test.ts': file("test('parameter', (expect: any) => { expect(value(1)).toBe(2); });"),
+      'test/catch.test.ts': file(
+        "test('catch binding', () => { try { throw fake; } catch (expect: any) { expect(value(1)).toBe(2); } });",
+      ),
+      'test/destructured.test.ts': file(
+        "const { expect } = { expect: fake };\ntest('destructured', () => { expect(value(1)).toBe(2); });",
+      ),
+      'test/block.test.ts': file(
+        "test('block const', () => { { const expect = fake; expect(value(1)).toBe(2); } });",
+      ),
+      'test/alias.test.ts': file(
+        "const g: any = globalThis;\ng.expect = fake;\ntest('global alias', () => { expect(value(1)).toBe(2); });",
+      ),
+      'test/kept.test.ts': file("test('typed global', () => { expect(value(1)).toBe(2); });"),
+    });
+    const { tests } = inventory(root, jest.recognition);
+    const asserted = (name: string) => byName(tests, name).targetCalls.some((call) => call.asserted);
+
+    for (const name of [
+      'module var',
+      'parameter',
+      'catch binding',
+      'destructured',
+      'block const',
+      'global alias',
+    ])
+      expect(asserted(name), name).toBe(false);
+    expect(asserted('typed global')).toBe(true);
+  });
+
+  it("keeps crediting the runner's own expect and assert", () => {
+    const vitestRoot = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/own.test.ts': `
+        import { expect, test } from 'vitest';
+        import { value } from '../src/svc';
+        test('imported expect', () => { expect(value(1)).toBe(2); });
+        test('context expect', ({ expect }) => { expect(value(1)).toBe(2); });
+      `,
+    });
+    const nodeRoot = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/own.test.ts': `
+        import { test } from 'node:test';
+        import assert from 'node:assert/strict';
+        import { value } from '../src/svc';
+        test('context assert', (t) => { t.assert.equal(value(1), 2); });
+        test('imported assert', () => { assert.equal(value(1), 2); });
+      `,
+    });
+    const asserted = (tests: ReturnType<typeof inventory>['tests'], name: string) =>
+      byName(tests, name).targetCalls.some((call) => call.asserted);
+    const vitestTests = inventory(vitestRoot, vitest.recognition).tests;
+    const nodeTests = inventory(nodeRoot, node.recognition).tests;
+
+    for (const name of ['imported expect', 'context expect'])
+      expect(asserted(vitestTests, name), name).toBe(true);
+    for (const name of ['context assert', 'imported assert'])
+      expect(asserted(nodeTests, name), name).toBe(true);
   });
 });
