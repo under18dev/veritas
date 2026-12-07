@@ -11055,7 +11055,7 @@ let contextCallbackIndex: number | undefined;
  * Whether a variable is never written after its declaration. Every write form counts: `x = …` and compound
  * assignments, `x++` and `x--`, a target of a destructuring assignment at any depth (`[x] = …`, `({ x } = …)`,
  * `({ a: x } = …)`, `({ a: [x] } = …)`, with or without defaults), and `for (x of …)` / `for (x in …)`. A name in an
- * object or array literal whose role cannot be told is taken as written.
+ * object or array literal that is not such a target (`() => ({ x })`, `f([x])`) is only read.
  */
 function neverReassigned(declaration: ts.VariableDeclaration, checker: ts.TypeChecker): boolean {
   const symbol = checker.getSymbolAtLocation(declaration.name);
@@ -11137,13 +11137,12 @@ function symbolWritten(symbol: ts.Symbol, source: ts.SourceFile, checker: ts.Typ
 
       if (target === node) return false;
 
+      // Anywhere else (`() => ({ expect })`, `return [x]`, `f({ x })`, `{ ...x }`) the literal only reads it.
       return (
         (ts.isBinaryExpression(parent) &&
           parent.left === target &&
           parent.operatorToken.kind === ts.SyntaxKind.EqualsToken) ||
-        ((ts.isForOfStatement(parent) || ts.isForInStatement(parent)) && parent.initializer === target) ||
-        // Inside a literal whose use is not one of the above: cannot be told, so taken as written.
-        !(ts.isCallExpression(parent) || ts.isVariableDeclaration(parent) || ts.isReturnStatement(parent))
+        ((ts.isForOfStatement(parent) || ts.isForInStatement(parent)) && parent.initializer === target)
       );
     }
   };
@@ -11436,6 +11435,8 @@ function assertionReadsProjectSideEffect(
 ): boolean {
   if (assertions.length === 0) return false;
   const read = new Set<ts.Symbol>();
+  /** Where the assertions that read each variable start. */
+  const readAt = new Map<ts.Symbol, number[]>();
 
   // Only what an assertion evaluates: `expect(() => hit)` never reads `hit`.
   for (const assertion of assertions)
@@ -11444,7 +11445,10 @@ function assertionReadsProjectSideEffect(
         if (ts.isIdentifier(node) && runsWithin(node, value, assertion)) {
           const symbol = checker.getSymbolAtLocation(node);
 
-          if (symbol) read.add(symbol);
+          if (symbol) {
+            read.add(symbol);
+            readAt.set(symbol, [...(readAt.get(symbol) ?? []), assertion.getStart()]);
+          }
         }
 
   if (read.size === 0) return false;
@@ -11453,7 +11457,8 @@ function assertionReadsProjectSideEffect(
    * Whether a node is inside what a project call is handed: a call of the test, or one anywhere in the file
    * (`app.get('/stream', (c) => streamSSE(c, …))` in a `describe`, `stream.onAbort(() => …)`).
    */
-  const insideHanded = (node: ts.Node): boolean => {
+  const insideHanded = (node: ts.Node): boolean => handingCall(node) !== undefined;
+  const handingCall = (node: ts.Node): ts.CallExpression | undefined => {
     for (
       let current: ts.Node = node;
       current.parent && !ts.isSourceFile(current.parent);
@@ -11466,10 +11471,21 @@ function assertionReadsProjectSideEffect(
         parent.arguments.includes(current as ts.Expression) &&
         (calls.has(parent) || isProjectCall(parent))
       )
-        return true;
+        return parent;
     }
 
-    return false;
+    return undefined;
+  };
+  /**
+   * Whether a closure the test itself hands on at `call` may write before an assertion reads it: the call comes before
+   * one of them, or sits in a loop of the test, which may run it again before any of them.
+   */
+  const handedBeforeRead = (call: ts.CallExpression, symbol: ts.Symbol): boolean => {
+    for (let current: ts.Node = call; current !== body && current.parent; current = current.parent)
+      if (ts.isIterationStatement(current, false)) return true;
+    const start = call.getStart();
+
+    return (readAt.get(symbol) ?? []).some((at) => at > start);
   };
   const source = body.getSourceFile();
   const nameOf = (fn: ts.Node): ts.Identifier | undefined =>
@@ -11631,7 +11647,13 @@ function assertionReadsProjectSideEffect(
       // Written by the test itself, not by a closure it hands on.
       if (current === body.parent) break;
 
-      if (insideHanded(current)) return true;
+      const handing = handingCall(current);
+
+      // Handed on by the test itself: only when that can happen before an assertion reads what it writes.
+      if (handing !== undefined) {
+        if (!contains(body, handing) || handedBeforeRead(handing, symbol)) return true;
+        continue;
+      }
       const name = nameOf(current);
 
       if (name && handedByName(name, 0)) return true;
@@ -11730,6 +11752,8 @@ const IDENTITY_ASSERTIONS = new Set([
   'null',
   'undefined',
 ]);
+/** Assertions whose constructor argument is checked with `instanceof`, which runs its `Symbol.hasInstance`. */
+const INSTANCE_ASSERTIONS = new Set(['toBeInstanceOf', 'instanceOf', 'instanceof', 'notInstanceOf']);
 /** Chain words of `expect(...)` that change no comparison (`not`, chai's `to.be`); `deep`, `resolves` and the like do. */
 const NEUTRAL_CHAIN_WORDS = new Set([
   'not',
@@ -11919,6 +11943,9 @@ function plainParameterUse(reference: ts.Identifier, given: ts.Type, checker: ts
 
         if (name === undefined || PREDICATE_MATCHERS.has(name)) return false;
 
+        // The constructor of `toBeInstanceOf(o)`: its `Symbol.hasInstance` runs.
+        if (INSTANCE_ASSERTIONS.has(name)) return primitive();
+
         // A deep or structural comparison walks the members, so getters run: plain only on a primitive, or with an
         // identity matcher (`toBe`).
         return primitive() || identityAssertion(parent);
@@ -11930,6 +11957,15 @@ function plainParameterUse(reference: ts.Identifier, given: ts.Type, checker: ts
         assertValidatorArgument(parent) === current
       )
         return false;
+      const callee = skipParens(parent.expression);
+      const method =
+        ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee)
+          ? memberName(callee)
+          : undefined;
+
+      // `assert.instanceOf(value, o)` (chai): the constructor's `Symbol.hasInstance` runs.
+      if (method !== undefined && INSTANCE_ASSERTIONS.has(method) && parent.arguments[1] === current)
+        return primitive();
 
       return primitive() || identityAssertion(parent);
     }
@@ -12294,13 +12330,73 @@ function identifierMayBeProject(identifier: ts.Identifier, ctx: Ctx, seen: Set<t
 
       if (!declaration.initializer || !(constant || neverReassigned(declaration, checker))) return true;
 
-      return mayBeProjectValue(declaration.initializer, ctx, seen);
+      return (
+        mayBeProjectValue(declaration.initializer, ctx, seen) ||
+        (ts.isIdentifier(declaration.name) && storesProjectValue(declaration.name, ctx, seen))
+      );
     }
 
     if (ts.isFunctionDeclaration(declaration) || ts.isClassDeclaration(declaration))
       return namesProjectValue(declaration, ctx, seen);
 
     return !ts.isEnumDeclaration(declaration);
+  });
+}
+
+/**
+ * Whether a local container is ever given project code after it is made: a member written (`holder.svc = svc`,
+ * `holder[k] = svc`), a method of it or a member called with one (`holder.push(svc)`, `map.set(k, svc)`), or it handed to
+ * a call with one (`Object.assign(holder, { svc })`).
+ */
+function storesProjectValue(name: ts.Identifier, ctx: Ctx, seen: Set<ts.Node>): boolean {
+  const { checker } = ctx;
+  const symbol = checker.getSymbolAtLocation(name);
+
+  if (symbol === undefined) return true;
+
+  return descendants(name.getSourceFile()).some((node) => {
+    if (!ts.isIdentifier(node) || node === name || node.text !== name.text) return false;
+
+    if (checker.getSymbolAtLocation(node) !== symbol) return false;
+    let chain: ts.Node = node;
+
+    while (
+      valueWrapper(chain.parent) ||
+      ((ts.isPropertyAccessExpression(chain.parent) || ts.isElementAccessExpression(chain.parent)) &&
+        chain.parent.expression === chain)
+    )
+      chain = chain.parent;
+    const parent = chain.parent;
+
+    // `holder.svc = svc`, `holder.list[0] = svc`, `holder.n += x`.
+    if (
+      chain !== node &&
+      ts.isBinaryExpression(parent) &&
+      parent.left === chain &&
+      parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+      parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+    )
+      return mayBeProjectValue(parent.right, ctx, seen);
+    const handed = (call: ts.CallExpression) =>
+      call.arguments.some(
+        (argument) =>
+          argument !== chain &&
+          mayBeProjectValue(ts.isSpreadElement(argument) ? argument.expression : argument, ctx, seen),
+      );
+
+    // `holder.push(svc)`, `holder.items.set(k, svc)`.
+    if (chain !== node && ts.isCallExpression(parent) && parent.expression === chain) return handed(parent);
+
+    // `Object.assign(holder, { svc })`: handed to a call with one. A member handed on (`sign(keys.privateKey)`) puts
+    // nothing in the container.
+    if (
+      chain === node &&
+      ts.isCallExpression(parent) &&
+      parent.arguments.some((argument) => argument === chain)
+    )
+      return handed(parent);
+
+    return false;
   });
 }
 

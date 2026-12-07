@@ -1648,4 +1648,88 @@ describe('test contexts and ordinary helpers', () => {
     expect(byName(tests, 'primitive receiver').suspicions).not.toContain('opaque_call');
     expect(byName(tests, 'object receiver').suspicions).toContain('opaque_call');
   });
+
+  it('reads a name in an object literal that is not a destructuring target as a read', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/expose.test.ts': `
+        import { value } from '../src/svc';
+        const expose = () => ({ expect });
+        const list = () => [expect];
+        test('kept expect', () => { expect(value(1)).toBe(2); });
+      `,
+    });
+    const { tests } = inventory(root, jest.recognition);
+
+    expect(byName(tests, 'kept expect').targetCalls.some((call) => call.asserted)).toBe(true);
+  });
+
+  it('takes a local container given a project value for project code', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/holder.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        const holder: any = {};
+        holder.svc = svc;
+        const list: any[] = [];
+        list.push(svc);
+        const assigned: any = {};
+        Object.assign(assigned, { svc });
+        const plain: any = {};
+        plain.n = 1;
+        function check(o) { expect(o.svc.price(1)).toBe(2); }
+        function first(xs) { expect(xs[0].price(1)).toBe(2); }
+        test('member write', () => { check(holder); });
+        test('push', () => { first(list); });
+        test('Object.assign', () => { check(assigned); });
+        test('plain member write', () => { check(plain); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of ['member write', 'push', 'Object.assign'])
+      expect(byName(tests, name).suspicions, name).toContain('opaque_call');
+    expect(byName(tests, 'plain member write').suspicions).not.toContain('opaque_call');
+  });
+
+  it('takes no writer the test hands on only after the assertions that read it', () => {
+    const root = tempProject({
+      'src/app.ts': 'export class App { on(handler: () => void) { handler(); } }\n',
+      'test/after.test.ts': `
+        import { expect, it } from 'vitest';
+        import { App } from '../src/app';
+        it('after', () => { let hit = false; expect(hit).toBe(false); new App().on(() => { hit = true; }); });
+        it('before', () => { let hit = false; new App().on(() => { hit = true; }); expect(hit).toBe(true); });
+        it('in a loop', () => {
+          let hit = false;
+          for (let i = 0; i < 2; i++) { expect(hit).toBe(i > 0); new App().on(() => { hit = true; }); }
+        });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    expect(byName(tests, 'after').suspicions).not.toContain('opaque_call');
+    // Before the assertion, the project call is linked to it anyway; in a loop it may write before a later read.
+    expect(byName(tests, 'before').targetCalls.some((call) => call.asserted)).toBe(true);
+    expect(byName(tests, 'in a loop').suspicions).toContain('opaque_call');
+  });
+
+  it('takes a parameter handed to an instance check as its constructor as a possible call', () => {
+    const root = tempProject({
+      'src/svc.ts': `${SERVICE}export class Service {}\n`,
+      'test/instance.test.ts': `
+        import { expect, test } from 'vitest';
+        import { Service, svc } from '../src/svc';
+        function isService(C) { expect(new Object()).toBeInstanceOf(C); }
+        function ofService(o) { expect(o).toBeInstanceOf(Object); }
+        test('constructor', () => { isService(Service); });
+        test('subject', () => { ofService(svc); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    expect(byName(tests, 'constructor').suspicions).toContain('opaque_call');
+    expect(byName(tests, 'subject').suspicions).not.toContain('opaque_call');
+  });
 });
