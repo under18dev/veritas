@@ -10939,6 +10939,9 @@ function isTestContext(identifier: ts.Identifier, checker: ts.TypeChecker, depth
 
   if (!declaration || !ts.isParameter(declaration)) return false;
 
+  // A context parameter written anywhere (`t = fake`) may hold anything.
+  if (ts.isIdentifier(declaration.name) && !bindingFixed(declaration.name, checker)) return false;
+
   return isContextParameter(declaration, checker, depth);
 }
 
@@ -10955,6 +10958,9 @@ function contextMemberPath(
   const declaration = checker.getSymbolAtLocation(identifier)?.valueDeclaration;
 
   if (!declaration || !ts.isBindingElement(declaration)) return undefined;
+
+  // A name written anywhere (`({ expect: e }) => { e = fake; … }`) may hold anything.
+  if (ts.isIdentifier(declaration.name) && !bindingFixed(declaration.name, checker)) return undefined;
   const path: string[] = [];
   let node: ts.Node = declaration;
 
@@ -11053,6 +11059,55 @@ let contextCallbackIndex: number | undefined;
  */
 function neverReassigned(declaration: ts.VariableDeclaration, checker: ts.TypeChecker): boolean {
   const symbol = checker.getSymbolAtLocation(declaration.name);
+
+  return symbol !== undefined && !symbolWritten(symbol, declaration.getSourceFile(), checker);
+}
+
+/** Whether a name always holds what it was bound to: a `const` does; any other only when nothing writes it. */
+function bindingFixed(name: ts.Identifier, checker: ts.TypeChecker): boolean {
+  if (ts.getCombinedNodeFlags(name.parent) & ts.NodeFlags.Const) return true;
+  const symbol = checker.getSymbolAtLocation(name);
+
+  return symbol !== undefined && !symbolWritten(symbol, name.getSourceFile(), checker);
+}
+
+const writtenSymbols = new WeakMap<ts.Symbol, boolean>();
+
+/**
+ * Whether the name a global or a binding is read through is written anywhere in its file (`expect = fake`,
+ * `require = fake`): by symbol when the checker knows it, else (a global without types) by any `name = …`.
+ */
+function nameRebound(identifier: ts.Identifier): boolean {
+  const source = identifier.getSourceFile();
+  const symbol = runnerChecker?.getSymbolAtLocation(identifier);
+
+  if (symbol && runnerChecker) return symbolWritten(symbol, source, runnerChecker);
+  let names = writtenGlobals.get(source);
+
+  if (names === undefined) {
+    const found = new Set<string>();
+
+    for (const node of descendants(source))
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+        const target = skipValueWrappers(node.left);
+
+        if (ts.isIdentifier(target)) found.add(target.text);
+      }
+    names = found;
+    writtenGlobals.set(source, names);
+  }
+
+  return names.has(identifier.text);
+}
+
+/** The plain names each file assigns (`name = …`), for globals the checker does not know. */
+const writtenGlobals = new WeakMap<ts.SourceFile, Set<string>>();
+
+/** Whether a file writes a variable anywhere (see `neverReassigned` for the forms). */
+function symbolWritten(symbol: ts.Symbol, source: ts.SourceFile, checker: ts.TypeChecker): boolean {
+  const cached = writtenSymbols.get(symbol);
+
+  if (cached !== undefined) return cached;
   /** Whether a literal (or a name in one) is the target of a destructuring assignment or a `for…in/of` head. */
   const writtenPattern = (node: ts.Node): boolean => {
     let target: ts.Node = node;
@@ -11118,19 +11173,21 @@ function neverReassigned(declaration: ts.VariableDeclaration, checker: ts.TypeCh
     return writtenPattern(node);
   };
 
-  return (
-    symbol !== undefined &&
-    descendants(declaration.getSourceFile()).every((node) => {
-      if (!ts.isIdentifier(node) || node === declaration.name) return true;
-      // The name of a shorthand property stands for the variable (`({ x } = …)`, `{ x }`).
-      const resolved =
-        ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
-          ? checker.getShorthandAssignmentValueSymbol(node.parent)
-          : checker.getSymbolAtLocation(node);
+  const name = symbol.getName();
+  const written = descendants(source).some((node) => {
+    if (!ts.isIdentifier(node) || node.text !== name) return false;
+    // The name of a shorthand property stands for the variable (`({ x } = …)`, `{ x }`).
+    const resolved =
+      ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
+        ? checker.getShorthandAssignmentValueSymbol(node.parent)
+        : checker.getSymbolAtLocation(node);
 
-      return resolved !== symbol || !assigned(node);
-    })
-  );
+    return resolved === symbol && assigned(node);
+  });
+
+  writtenSymbols.set(symbol, written);
+
+  return written;
 }
 
 /** Whether a name is written in a type (`typeof t`, an annotation, the type of `satisfies`), which runs nothing. */
@@ -11447,7 +11504,7 @@ function assertionReadsProjectSideEffect(
 
     return false;
   };
-  /** The variable a node writes: an assignment's or update's target, a member written, or a method called on it. */
+  /** The variable a node writes: an assignment's or update's target, a member written, or a method called on it (not on a primitive). */
   const written = (node: ts.Node): ts.Identifier | undefined => {
     let target: ts.Expression | undefined;
 
@@ -11462,8 +11519,12 @@ function assertionReadsProjectSideEffect(
       (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken)
     )
       target = node.operand;
-    else if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(skipParens(node.expression)))
+    else if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(skipParens(node.expression))) {
       target = (skipParens(node.expression) as ts.PropertyAccessExpression).expression;
+
+      // A method of a primitive (`hit.toUpperCase()`): a primitive cannot change, so nothing is written.
+      if (primitiveType(checker.getTypeAtLocation(target))) return undefined;
+    }
 
     if (target === undefined) return undefined;
     let root = skipValueWrappers(target);
@@ -11646,6 +11707,86 @@ function matcherCall(call: ts.CallExpression): boolean {
   return ts.isCallExpression(current) && (isExpectCall(current) || matcherCall(current));
 }
 
+/** Matchers and assertions that compare by identity or test a value without reading its members. */
+const IDENTITY_ASSERTIONS = new Set([
+  'toBe',
+  'toBeDefined',
+  'toBeUndefined',
+  'toBeNull',
+  'toBeTruthy',
+  'toBeFalsy',
+  'toBeInstanceOf',
+  'toBeTypeOf',
+  'ok',
+  'strictEqual',
+  'notStrictEqual',
+  'isOk',
+  'isNotOk',
+  'exist',
+  'instanceOf',
+  'instanceof',
+  'true',
+  'false',
+  'null',
+  'undefined',
+]);
+/** Chain words of `expect(...)` that change no comparison (`not`, chai's `to.be`); `deep`, `resolves` and the like do. */
+const NEUTRAL_CHAIN_WORDS = new Set([
+  'not',
+  'to',
+  'be',
+  'is',
+  'been',
+  'that',
+  'which',
+  'and',
+  'have',
+  'has',
+  'does',
+]);
+
+/**
+ * Whether an assertion only compares what it is given by identity or tests it (`expect(o).toBe(x)`,
+ * `expect(x).not.toBe(o)`, `assert.strictEqual(o, x)`, `assert.ok(o)`), never walking its members as a deep or
+ * structural comparison does (`toEqual`, `toMatchObject`, `deepStrictEqual`, chai's `deep`), which runs getters. Chai's
+ * `equal` compares with `===` unless `deep` is in the chain.
+ */
+function identityAssertion(call: ts.CallExpression): boolean {
+  let expectCall: ts.Expression = call;
+
+  while (!(ts.isCallExpression(expectCall) && isExpectCall(expectCall))) {
+    const next: ts.Expression = ts.isCallExpression(expectCall)
+      ? skipParens(expectCall.expression)
+      : ts.isPropertyAccessExpression(expectCall) || ts.isElementAccessExpression(expectCall)
+        ? skipParens(expectCall.expression)
+        : expectCall;
+
+    if (next === expectCall) break;
+    expectCall = next;
+  }
+
+  if (ts.isCallExpression(expectCall) && isExpectCall(expectCall)) {
+    const names = matcherNames(expectCall);
+    const last = names[names.length - 1];
+
+    return (
+      last !== undefined &&
+      (IDENTITY_ASSERTIONS.has(last) || last === 'equal' || last === 'equals') &&
+      names.slice(0, -1).every((name) => NEUTRAL_CHAIN_WORDS.has(name))
+    );
+  }
+  const resolved = nodeAssertCall(call);
+
+  if (resolved !== undefined) return IDENTITY_ASSERTIONS.has(resolved.name);
+  const callee = skipParens(call.expression);
+  const name =
+    ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee)
+      ? memberName(callee)
+      : undefined;
+
+  return name !== undefined && IDENTITY_ASSERTIONS.has(name);
+}
+
 /**
  * Whether one use of a helper's parameter only reads it as a plain value: compared or tested without coercion (`===`,
  * `== null`, `typeof`, `!`, the left of `instanceof`), coerced when it is a primitive (arithmetic, `<`, a template), or
@@ -11776,14 +11917,21 @@ function plainParameterUse(reference: ts.Identifier, given: ts.Type, checker: ts
             ? memberName(callee)
             : undefined;
 
-        return name !== undefined && !PREDICATE_MATCHERS.has(name);
+        if (name === undefined || PREDICATE_MATCHERS.has(name)) return false;
+
+        // A deep or structural comparison walks the members, so getters run: plain only on a primitive, or with an
+        // identity matcher (`toBe`).
+        return primitive() || identityAssertion(parent);
       }
 
-      return (
-        (isExpectCall(parent) || isAssertCall(parent)) &&
-        runCallbackArgument(parent) !== current &&
-        assertValidatorArgument(parent) !== current
-      );
+      if (
+        !(isExpectCall(parent) || isAssertCall(parent)) ||
+        runCallbackArgument(parent) === current ||
+        assertValidatorArgument(parent) === current
+      )
+        return false;
+
+      return primitive() || identityAssertion(parent);
     }
 
     return false;
@@ -11991,7 +12139,8 @@ function primitiveType(type: ts.Type): boolean {
  * Whether what a call returns may be project code. A primitive result is not. Otherwise it depends on what is called:
  * a project function may return project code; a package or builtin function may only when it is handed any, as an
  * argument or the receiver (`Object.assign({}, svc)`, `[svc].map(…)`, `Array.from(svcs)`); a local function returns what
- * its return statements give, and may when one of them may or cannot be read. Anything else may.
+ * its return statements give (a generator, also what it yields), and may when one of them may or cannot be read.
+ * Anything else may.
  */
 function callResultMayBeProject(
   call: ts.CallExpression | ts.TaggedTemplateExpression,
@@ -12048,17 +12197,18 @@ function callResultMayBeProject(
     seen.add(fn);
 
     if (!ts.isBlock(fn.body)) return mayBeProjectValue(fn.body, ctx, seen);
-    const returns: ts.ReturnStatement[] = [];
+    // What it returns, and, for a generator, what it yields (`yield svc`, `yield* services`).
+    const values: ts.Expression[] = [];
     const visit = (node: ts.Node) => {
-      if (ts.isReturnStatement(node)) returns.push(node);
-      else if (!ts.isFunctionLike(node) && !ts.isClassLike(node)) ts.forEachChild(node, visit);
+      if ((ts.isReturnStatement(node) || ts.isYieldExpression(node)) && node.expression)
+        values.push(node.expression);
+
+      if (!ts.isFunctionLike(node) && !ts.isClassLike(node)) ts.forEachChild(node, visit);
     };
 
     ts.forEachChild(fn.body, visit);
 
-    return returns.some(
-      (each) => each.expression !== undefined && mayBeProjectValue(each.expression, ctx, seen),
-    );
+    return values.some((each) => mayBeProjectValue(each, ctx, seen));
   });
 }
 
@@ -14458,7 +14608,11 @@ function isContextAssertion(
   const isContext = (identifier: ts.Identifier) => {
     const symbol = checker.getSymbolAtLocation(identifier);
 
-    return symbol !== undefined && parameters.has(symbol);
+    return (
+      symbol !== undefined &&
+      parameters.has(symbol) &&
+      !symbolWritten(symbol, identifier.getSourceFile(), checker)
+    );
   };
 
   // `t.is(…)`, and Vitest's `ctx.expect(…)` (the runner's `expect` read from the context).
@@ -14649,6 +14803,9 @@ function isExpectCall(node: ts.CallExpression): boolean {
 
   if (root === undefined) return false;
 
+  // `expect = fake` anywhere: it may hold anything.
+  if (nameRebound(root)) return false;
+
   if (runner.expect.has(root.text) || runner.typeLevel.has(root.text)) return true;
 
   // `expect` destructured from the test context under another name (`(row, { expect: check }) => check(x)`).
@@ -14780,7 +14937,11 @@ function requiredExport(expression: ts.Expression): string {
  * Node's types, or none at all), or a name bound to `createRequire(…)` (`const load = createRequire(import.meta.url)`).
  */
 function isCommonJsRequire(identifier: ts.Identifier): boolean {
-  const declarations = runnerChecker?.getSymbolAtLocation(identifier)?.declarations ?? [];
+  const symbol = runnerChecker?.getSymbolAtLocation(identifier);
+  const declarations = symbol?.declarations ?? [];
+
+  // `require = fake` (or a `let` holding `createRequire(…)` written again) may load anything.
+  if (nameRebound(identifier)) return false;
 
   // `const load = createRequire(import.meta.url)`, under any name, at the top level or in a function.
   if (identifier.text !== 'require')
@@ -14988,6 +15149,12 @@ function bindAssertNames(
   exported: string,
 ): void {
   if (ts.isIdentifier(name)) {
+    // A `let` or `var` written anywhere (`assert = fake`) may hold anything.
+    if (
+      !(ts.getCombinedNodeFlags(name.parent) & ts.NodeFlags.Const) &&
+      !(runnerChecker && bindingFixed(name, runnerChecker))
+    )
+      return;
     names.set(name.text, { declaration, exported });
 
     return;

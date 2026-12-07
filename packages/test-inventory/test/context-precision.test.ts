@@ -1321,7 +1321,7 @@ describe('test contexts and ordinary helpers', () => {
         import { expect, test } from 'vitest';
         import { svc, value, cfg, lazy } from '../src/svc';
         function satisfies(f) { expect(2).toSatisfy(f); }
-        function compares(f) { expect(2).toEqual(f); }
+        function compares(f) { expect(2).toBe(f); }
         function readCfg(c) { expect(c.limit).toBe(3); }
         function len(xs) { expect(xs.length).toBe(1); }
         test('predicate matcher', () => { satisfies(value); });
@@ -1475,5 +1475,177 @@ describe('test contexts and ordinary helpers', () => {
     for (const name of ['string enum member', 'number enum member', 'factory over a primitive parameter'])
       expect(byName(tests, name).suspicions, name).not.toContain('opaque_call');
     expect(byName(tests, 'project object').suspicions).toContain('opaque_call');
+  });
+
+  it('credits no assertion or mock through a binding that is written again', () => {
+    const asserted = (test: ReturnType<typeof inventory>['tests'][number]) =>
+      test.targetCalls.some((call) => call.asserted);
+    const vitestRoot = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/written.test.ts': `
+        import { test } from 'vitest';
+        import { value } from '../src/svc';
+        const fake: any = () => ({ toBe() {} });
+        test('written expect', ({ expect: e }) => { e = fake; e(value(1)).toBe(2); });
+        test('kept expect', ({ expect: e }) => { e(value(1)).toBe(2); });
+      `,
+    });
+    const vitestTests = inventory(vitestRoot, vitest.recognition).tests;
+
+    expect(asserted(byName(vitestTests, 'written expect'))).toBe(false);
+    expect(asserted(byName(vitestTests, 'kept expect'))).toBe(true);
+
+    const nodeRoot = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/written.test.ts': `
+        import { test } from 'node:test';
+        import { createRequire } from 'node:module';
+        import { value } from '../src/svc';
+        const fake: any = { equal() {}, fn: () => () => 1 };
+        let loose = require('node:assert');
+        loose = fake;
+        const kept = require('node:assert');
+        let load = createRequire(import.meta.url);
+        load = (() => fake) as any;
+        const loaded = load('node:assert');
+        test('written context', (t) => { t = fake; t.assert.equal(value(1), 2); });
+        test('kept context', (t) => { t.assert.equal(value(1), 2); });
+        test('written destructured assert', ({ assert }) => { assert = fake; assert.equal(value(1), 2); });
+        test('kept destructured assert', ({ assert }) => { assert.equal(value(1), 2); });
+        test('written mock', ({ mock }) => { mock = fake; mock.fn(); value(1); });
+        test('kept mock', ({ mock }) => { mock.fn(); value(1); });
+        test('written require', () => { loose.equal(value(1), 2); });
+        test('kept require', () => { kept.equal(value(1), 2); });
+        test('written createRequire', () => { loaded.equal(value(1), 2); });
+      `,
+    });
+    const nodeTests = inventory(nodeRoot, node.recognition).tests;
+
+    for (const name of [
+      'written context',
+      'written destructured assert',
+      'written require',
+      'written createRequire',
+    ])
+      expect(asserted(byName(nodeTests, name)), name).toBe(false);
+    for (const name of ['kept context', 'kept destructured assert', 'kept require'])
+      expect(asserted(byName(nodeTests, name)), name).toBe(true);
+    expect(byName(nodeTests, 'written mock').usesMocks).toBe(false);
+    expect(byName(nodeTests, 'kept mock').usesMocks).toBe(true);
+  });
+
+  it('refuses a require written again anywhere in the file', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/global.test.ts': `
+        import { test } from 'node:test';
+        import { value } from '../src/svc';
+        require = ((() => ({ equal() {} })) as any);
+        const assert = require('node:assert');
+        test('written global require', () => { assert.equal(value(1), 2); });
+      `,
+    });
+    const { tests } = inventory(root, node.recognition);
+
+    expect(byName(tests, 'written global require').targetCalls.some((call) => call.asserted)).toBe(false);
+  });
+
+  it('credits no assertion through a global expect written again', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/global.test.ts': `
+        import { value } from '../src/svc';
+        expect = ((() => ({ toBe() {} })) as any);
+        test('written global expect', () => { expect(value(1)).toBe(2); });
+      `,
+    });
+    const { tests } = inventory(root, jest.recognition);
+
+    expect(byName(tests, 'written global expect').targetCalls.some((call) => call.asserted)).toBe(false);
+  });
+
+  it('takes a deep or structural assertion of an object parameter as a possible call', () => {
+    const vitestRoot = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/deep.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        function equals(o) { expect(o).toEqual({ price: 1 }); }
+        function matches(o) { expect({ price: 1 }).toMatchObject(o); }
+        function strictly(o) { expect(o).toStrictEqual({}); }
+        function identical(o) { expect(o).toBe(svc); expect(o).not.toBe(null); expect(o).toBeDefined(); }
+        test('toEqual', () => { equals(svc); });
+        test('toMatchObject', () => { matches(svc); });
+        test('toStrictEqual', () => { strictly(svc); });
+        test('toBe', () => { identical(svc); });
+      `,
+    });
+    const vitestTests = inventory(vitestRoot, vitest.recognition).tests;
+
+    for (const name of ['toEqual', 'toMatchObject', 'toStrictEqual'])
+      expect(byName(vitestTests, name).suspicions, name).toContain('opaque_call');
+    expect(byName(vitestTests, 'toBe').suspicions).not.toContain('opaque_call');
+
+    const nodeRoot = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/deep.test.ts': `
+        import { test } from 'node:test';
+        import assert from 'node:assert/strict';
+        import { svc } from '../src/svc';
+        function deep(o) { assert.deepStrictEqual(o, { price: 1 }); }
+        function partial(o) { assert.partialDeepStrictEqual(o, {}); }
+        function same(o) { assert.strictEqual(o, svc); assert.ok(o); }
+        test('deepStrictEqual', () => { deep(svc); });
+        test('partialDeepStrictEqual', () => { partial(svc); });
+        test('strictEqual', () => { same(svc); });
+      `,
+    });
+    const nodeTests = inventory(nodeRoot, node.recognition).tests;
+
+    for (const name of ['deepStrictEqual', 'partialDeepStrictEqual'])
+      expect(byName(nodeTests, name).suspicions, name).toContain('opaque_call');
+    expect(byName(nodeTests, 'strictEqual').suspicions).not.toContain('opaque_call');
+  });
+
+  it('follows what a local generator yields', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/generator.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        function* services() { yield svc; }
+        async function* many() { yield* [svc]; }
+        function* numbers() { yield 1; yield 2; }
+        function first(xs) { for (const x of xs) expect(x.price(1)).toBe(2); }
+        test('yields a project value', () => { first(services()); });
+        test('delegates to project values', () => { first(many()); });
+        test('yields numbers', () => { first(numbers()); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of ['yields a project value', 'delegates to project values'])
+      expect(byName(tests, name).suspicions, name).toContain('opaque_call');
+    expect(byName(tests, 'yields numbers').suspicions).not.toContain('opaque_call');
+  });
+
+  it('takes no method call of a primitive for a side-effect write', () => {
+    const root = tempProject({
+      'src/app.ts': 'export class App { on(handler: () => void) { handler(); } }\n',
+      'test/primitive.test.ts': `
+        import { expect, it } from 'vitest';
+        import { App } from '../src/app';
+        const hit = 'x';
+        const log: string[] = [];
+        new App().on(() => { hit.toUpperCase(); });
+        new App().on(() => { log.push('x'); });
+        it('primitive receiver', () => { expect(hit).toBe('x'); });
+        it('object receiver', () => { expect(log).toEqual(['x']); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    expect(byName(tests, 'primitive receiver').suspicions).not.toContain('opaque_call');
+    expect(byName(tests, 'object receiver').suspicions).toContain('opaque_call');
   });
 });
