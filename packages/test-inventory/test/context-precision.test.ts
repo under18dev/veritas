@@ -2361,4 +2361,111 @@ describe('test contexts and ordinary helpers', () => {
     expect(asserted('shadowed global object')).toBe(true);
     expect(asserted('real global write')).toBe(false);
   });
+
+  it('keeps a helper argument whose evaluation is not shown inert opaque, and plain shapes plain', () => {
+    const root = tempProject({
+      'src/svc.ts': [
+        'export const list = { *[Symbol.iterator]() { yield 1; } };',
+        'export const thenable = { then(resolve: (v: number) => void) { resolve(2); } };',
+        'export enum Alg { A = "A" }',
+        '',
+      ].join('\n'),
+      'test/inert.test.ts': `
+        import { expect, test } from 'vitest';
+        import { list, thenable, Alg } from '../src/svc';
+        const localPlain = { x: 1 };
+        const localCases = [{ hash: 'SHA-256' }];
+        const a = 1;
+        function check(x) { expect(x).toBe(1); }
+        test('nested spread', () => { check(...[...(list as any)]); });
+        test('await thenable', async () => { check(await thenable); });
+        test('literal', () => { check(1); });
+        for (const tc of localCases) test('loop member', () => { check(tc.hash); });
+        test('enum member', () => { check(Alg.A); });
+        test('local member', () => { check(localPlain.x); });
+        test('array literal', () => { check([1, 2]); });
+        test('arithmetic', () => { check(a + 1); });
+        test('await native promise', async () => { check(await Promise.resolve(1)); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of ['nested spread', 'await thenable'])
+      expect(byName(tests, name).suspicions, name).toContain('opaque_call');
+    for (const name of [
+      'literal',
+      'loop member',
+      'enum member',
+      'local member',
+      'array literal',
+      'arithmetic',
+      'await native promise',
+    ])
+      expect(byName(tests, name).suspicions, name).not.toContain('opaque_call');
+  });
+
+  it('keeps a helper argument that hands a project value to the standard library or a computed key opaque', () => {
+    const root = tempProject({
+      'src/svc.ts': 'export const svc = { toJSON() { return 1; }, valueOf() { return 1; } };\n',
+      'test/library.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        const m: any = {};
+        function check(x) { expect(x).toBe(1); }
+        test('JSON.stringify', () => { check(JSON.stringify(svc)); });
+        test('join', () => { check([svc].join()); });
+        test('Math.max', () => { check(Math.max(svc as any, 1)); });
+        test('isNaN', () => { check(!isNaN(svc as any)); });
+        test('computed key', () => { check(m[svc as any]); });
+        test('plain library call', () => { check(Math.max(1, 2)); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of ['JSON.stringify', 'join', 'Math.max', 'isNaN', 'computed key'])
+      expect(byName(tests, name).suspicions, name).toContain('opaque_call');
+    expect(byName(tests, 'plain library call').suspicions).not.toContain('opaque_call');
+  });
+
+  it('distrusts an untyped global expect when the global object is written through an alias or handed on', () => {
+    const fake = 'function () { return { toBe() {} }; }';
+    const body = (name: string) =>
+      `test('${name}', () => { expect(require('../src/svc').value(1)).toBe(2); });`;
+    const root = tempProject({
+      'src/svc.js': 'exports.value = (n) => n + 1;\n',
+      'test/const-alias.test.js': `const g = globalThis;\ng.expect = ${fake};\n${body('const alias')}`,
+      'test/var-alias.test.js': `var g2 = globalThis;\ng2.expect = ${fake};\n${body('var alias')}`,
+      'test/handed.test.js': `function set(o) { o.expect = ${fake}; }\nset(globalThis);\n${body('handed on')}`,
+      'test/assign.test.js': `Object.assign(globalThis, { expect: ${fake} });\n${body('Object.assign')}`,
+      'test/assign-unknown.test.js': `const overrides = { expect: ${fake} };\nObject.assign(globalThis, overrides);\n${body('Object.assign of a value')}`,
+      'test/assign-other.test.js': `Object.assign(globalThis, { manifest: 1 });\n${body('Object.assign of other names')}`,
+      'test/function.test.js': `Function('return this')().expect = ${fake};\n${body('Function')}`,
+      'test/eval.test.js': `(0, eval)('this').expect = ${fake};\n${body('indirect eval')}`,
+      'test/shadow.test.js': `function unused() { const globalThis = {}; globalThis.expect = ${fake}; return globalThis; }\n${body('shadowed')}`,
+      'test/untouched.test.js': body('untouched'),
+    });
+    const { tests } = inventoryTests({
+      recognition: jest.recognition,
+      root,
+      config: VeritasConfig.parse({ analysis: { testInclude: ['test/*.test.js'] } }),
+    });
+    const asserted = (name: string) => byName(tests, name).targetCalls.some((call) => call.asserted);
+
+    for (const name of [
+      'const alias',
+      'var alias',
+      'handed on',
+      'Object.assign',
+      'Function',
+      'indirect eval',
+    ])
+      expect(asserted(name), name).toBe(false);
+    // Handed on or made from a string: whether it was rebound is not known.
+    for (const name of ['handed on', 'Object.assign of a value', 'Function', 'indirect eval']) {
+      expect(byName(tests, name).suspicions, name).toContain('opaque_call');
+      expect(byName(tests, name).suspicions, name).not.toContain('no_assertion');
+    }
+    for (const name of ['shadowed', 'untouched', 'Object.assign of other names'])
+      expect(asserted(name), name).toBe(true);
+  });
 });
