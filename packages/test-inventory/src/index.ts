@@ -11091,7 +11091,7 @@ function globalWrites(source: ts.SourceFile): { plain: Set<string>; global: Set<
 
       if (!ts.isIdentifier(value) || depth > ALIAS_DEPTH) return false;
 
-      const symbol = runnerChecker?.getSymbolAtLocation(value);
+      const symbol = runnerChecker && valueSymbolAt(value, runnerChecker);
       const declarations = symbol?.declarations ?? [];
 
       // The global object itself: not a local of that name (`const globalThis = {}` in some scope).
@@ -11134,7 +11134,10 @@ function globalWrites(source: ts.SourceFile): { plain: Set<string>; global: Set<
       if (ts.isIdentifier(node) && globalObject(node) && !followedGlobalUse(node)) found.escaped = true;
 
       // Code made from a string (`Function('return this')()`, `(0, eval)('this')`, `eval(…)`) may reach it.
-      if ((ts.isCallExpression(node) || ts.isNewExpression(node)) && codeFromString(node.expression))
+      if (
+        (ts.isCallExpression(node) || ts.isNewExpression(node)) &&
+        codeFromString(node.expression, globalObject)
+      )
         found.escaped = true;
 
       // `Object.defineProperty(globalThis, 'expect', …)`, `Reflect.defineProperty(…)`.
@@ -11183,6 +11186,15 @@ function nameRebound(identifier: ts.Identifier): boolean {
   if (symbol && runnerChecker) return symbolWritten(symbol, source, runnerChecker);
 
   return names.plain.has(identifier.text);
+}
+
+/** The variable a name stands for: in a shorthand property (`{ holder }`), the variable, not the property. */
+function valueSymbolAt(identifier: ts.Identifier, checker: ts.TypeChecker): ts.Symbol | undefined {
+  const parent = identifier.parent;
+
+  return ts.isShorthandPropertyAssignment(parent) && parent.name === identifier
+    ? checker.getShorthandAssignmentValueSymbol(parent)
+    : checker.getSymbolAtLocation(identifier);
 }
 
 /** Whether a name stands for a global (declared ambiently, or not at all), not an import or a local. */
@@ -11316,22 +11328,30 @@ function assignedKeys(call: ts.CallExpression): string[] | undefined {
   return keys;
 }
 
-/** Whether a callee runs code made from a string: `Function`, `eval`, directly or not (`(0, eval)`, `globalThis.eval`). */
-function codeFromString(callee: ts.Expression): boolean {
+/**
+ * Whether a callee is the global `Function` or `eval`, which run code made from a string: by its own name with nothing
+ * local declaring it, directly or not (`(0, eval)`), or as a member of the global object (`globalThis.eval`,
+ * `window.Function`). A method of that name (`parser.eval(1)`) or a local `Function` is not.
+ */
+function codeFromString(
+  callee: ts.Expression,
+  globalObject: (expression: ts.Expression) => boolean,
+): boolean {
   let value = skipValueWrappers(callee);
 
   while (ts.isBinaryExpression(value) && value.operatorToken.kind === ts.SyntaxKind.CommaToken)
     value = skipValueWrappers(value.right);
-  const name = ts.isIdentifier(value)
-    ? value.text
-    : ts.isPropertyAccessExpression(value) || ts.isElementAccessExpression(value)
-      ? memberName(value)
-      : undefined;
+  const dynamic = (name: string | undefined) => name === 'Function' || name === 'eval';
 
-  return name === 'Function' || name === 'eval';
+  if (ts.isIdentifier(value)) return dynamic(value.text) && globalName(value);
+
+  return (
+    (ts.isPropertyAccessExpression(value) || ts.isElementAccessExpression(value)) &&
+    dynamic(memberName(value)) &&
+    globalObject(value.expression)
+  );
 }
 
-/** Calls that define or redefine a property (`Object.defineProperty(o, 'x', { get })`), or replace a prototype. */
 /** Methods of the standard library that run the callbacks they are given during the call and keep none. */
 const CONSUMING_METHODS = new Set([
   'map',
@@ -11350,6 +11370,7 @@ const CONSUMING_METHODS = new Set([
   'toSorted',
   'from',
 ]);
+/** Calls that define or redefine a property (`Object.defineProperty(o, 'x', { get })`), or replace a prototype. */
 const DESCRIPTOR_WRITERS = new Set([
   'defineProperty',
   'defineProperties',
@@ -12555,12 +12576,19 @@ function inertEvaluation(expression: ts.Expression, ctx: Ctx): boolean {
       )
         return false;
 
-      if (
-        !externalFunction(
-          member ? (ts.isPropertyAccessExpression(member) ? member.name : member.argumentExpression) : callee,
-        )
-      )
-        return true;
+      const kind = calleeKind(
+        member ? (ts.isPropertyAccessExpression(member) ? member.name : member.argumentExpression) : callee,
+        ctx,
+      );
+
+      // A project function: a call of it the inventory reads. A function of the test files: inert only when nothing
+      // it does, through other local functions too, may reach project code.
+      if (kind === 'project' || kind === 'local') return true;
+
+      if (kind === 'impure') return false;
+
+      // Not known (a parameter, a value): only when it is not project code itself.
+      if (kind === 'unknown') return !mayBeProjectValue(callee, ctx, new Set());
 
       return [...handed, ...(member ? [member.expression] : [])].every((each) =>
         notProject(ts.isSpreadElement(each) ? each.expression : each),
@@ -12569,28 +12597,136 @@ function inertEvaluation(expression: ts.Expression, ctx: Ctx): boolean {
 
     return false;
   };
-  /** Whether a function is the standard library's or a package's (declared in a declaration file), or not known. */
-  const externalFunction = (name: ts.Node): boolean => {
-    let symbol = checker.getSymbolAtLocation(name);
+  return inert(expression);
+}
 
-    try {
-      if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
-    } catch {
-      return true;
-    }
-    const declarations = symbol?.declarations ?? [];
+/**
+ * What a called function is: `project` code; the standard library's or a package's (`external`, also a global not
+ * declared at all); a function of the test files that reaches no project code (`local`) or may (`impure`, see
+ * `localFunctionPure`); or `unknown` (a parameter, a value held somewhere).
+ */
+function calleeKind(name: ts.Node, ctx: Ctx): 'project' | 'external' | 'local' | 'impure' | 'unknown' {
+  const { checker } = ctx;
+  let symbol = checker.getSymbolAtLocation(name);
 
-    return (
-      declarations.length === 0 ||
-      declarations.some((declaration) => {
-        const file = declaration.getSourceFile();
+  try {
+    if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+  } catch {
+    return 'unknown';
+  }
+  const declarations = symbol?.declarations ?? [];
 
-        return file.isDeclarationFile || path.resolve(file.fileName).split(path.sep).includes('node_modules');
-      })
-    );
+  if (declarations.length === 0) return 'external';
+
+  if (
+    declarations.some((declaration) => ctx.projectSet.has(path.resolve(declaration.getSourceFile().fileName)))
+  )
+    return 'project';
+  const external = (declaration: ts.Node) => {
+    const file = declaration.getSourceFile();
+
+    return file.isDeclarationFile || path.resolve(file.fileName).split(path.sep).includes('node_modules');
   };
 
-  return inert(expression);
+  if (declarations.every(external)) return 'external';
+  const functions = declarations.map(localFunctionOf);
+
+  if (functions.some((fn) => fn === undefined)) return 'unknown';
+
+  return functions.every((fn) => fn !== undefined && localFunctionPure(fn, ctx, 0, new Set()))
+    ? 'local'
+    : 'impure';
+}
+
+/** The function a declaration of the test files names: a function or method, or a variable or property holding one. */
+function localFunctionOf(declaration: ts.Node): ts.FunctionLikeDeclaration | undefined {
+  if (
+    ts.isFunctionDeclaration(declaration) ||
+    ts.isMethodDeclaration(declaration) ||
+    ts.isFunctionExpression(declaration) ||
+    ts.isArrowFunction(declaration)
+  )
+    return declaration;
+  const initializer =
+    (ts.isVariableDeclaration(declaration) ||
+      ts.isPropertyAssignment(declaration) ||
+      ts.isPropertyDeclaration(declaration)) &&
+    declaration.initializer
+      ? skipValueWrappers(declaration.initializer)
+      : undefined;
+
+  return initializer && (ts.isArrowFunction(initializer) || ts.isFunctionExpression(initializer))
+    ? initializer
+    : undefined;
+}
+
+/**
+ * Whether a local function reaches no project code: no name in it, declared outside it, may stand for project code
+ * (see `identifierMayBeProject`), and every local function it names is such a function too, followed up to
+ * `ALIAS_DEPTH` deep. A cycle or a deeper chain is not shown pure.
+ */
+function localFunctionPure(
+  fn: ts.FunctionLikeDeclaration,
+  ctx: Ctx,
+  depth: number,
+  visiting: Set<ts.Node>,
+): boolean {
+  const { checker } = ctx;
+
+  if (
+    depth > ALIAS_DEPTH ||
+    visiting.has(fn) ||
+    ctx.projectSet.has(path.resolve(fn.getSourceFile().fileName))
+  )
+    return false;
+  visiting.add(fn);
+
+  try {
+    return descendants(fn).every((each) => {
+      if (!ts.isIdentifier(each) || inTypePosition(each)) return true;
+      const parent = each.parent;
+
+      if (
+        (ts.isPropertyAccessExpression(parent) && parent.name === each) ||
+        ((ts.isPropertyAssignment(parent) ||
+          ts.isMethodDeclaration(parent) ||
+          ts.isPropertyDeclaration(parent) ||
+          ts.isGetAccessorDeclaration(parent) ||
+          ts.isSetAccessorDeclaration(parent)) &&
+          parent.name === each) ||
+        (ts.isBindingElement(parent) && parent.propertyName === each) ||
+        ts.isQualifiedName(parent)
+      )
+        return true;
+      const symbol =
+        ts.isShorthandPropertyAssignment(parent) && parent.name === each
+          ? checker.getShorthandAssignmentValueSymbol(parent)
+          : checker.getSymbolAtLocation(each);
+      const declarations = symbol?.declarations ?? [];
+
+      // Its own parameters, locals and name.
+      if (
+        declarations.length > 0 &&
+        declarations.every(
+          (declaration) => contains(fn, declaration) || declaration === fn || declaration === fn.parent,
+        )
+      )
+        return true;
+      const local = declarations.length === 1 ? localFunctionOf(declarations[0] as ts.Node) : undefined;
+
+      // Another function of the test files: pure only if it is too.
+      if (
+        local !== undefined &&
+        !local.getSourceFile().isDeclarationFile &&
+        !ctx.projectSet.has(path.resolve(local.getSourceFile().fileName))
+      )
+        return localFunctionPure(local, ctx, depth + 1, visiting);
+
+      return !identifierMayBeProject(each, ctx, new Set());
+    });
+  } finally {
+    visiting.delete(fn);
+  }
 }
 
 /**
@@ -13160,7 +13296,8 @@ function storesProjectValue(name: ts.Identifier, ctx: Ctx, seen: Set<ts.Node>): 
   return descendants(name.getSourceFile()).some((node) => {
     if (!ts.isIdentifier(node) || node === name || node.text !== name.text) return false;
 
-    if (checker.getSymbolAtLocation(node) !== symbol) return false;
+    // A shorthand (`{ holder }`) stands for the variable, not the property.
+    if (valueSymbolAt(node, checker) !== symbol) return false;
     let chain: ts.Node = node;
 
     while (
@@ -13200,6 +13337,15 @@ function storesProjectValue(name: ts.Identifier, ctx: Ctx, seen: Set<ts.Node>): 
       // Or handed to project code, or to a local function naming any, which may put project code in it.
       return handed(parent) || calleeMayStore(parent, chain as ts.Expression, ctx, seen);
 
+    // Put in a literal handed straight to the standard library or a package with no project code
+    // (`new Request(url, { body })`): nothing there puts project code in it.
+    if (
+      (ts.isPropertyAssignment(parent) && parent.initializer === chain) ||
+      ts.isShorthandPropertyAssignment(parent) ||
+      ts.isArrayLiteralExpression(parent)
+    )
+      return !literalHandedToLibrary(parent, ctx, seen);
+
     // Escaped under another name (`const alias = holder`, `x = holder`, returned, put in a literal): what is written
     // through that is not followed.
     return (
@@ -13208,12 +13354,56 @@ function storesProjectValue(name: ts.Identifier, ctx: Ctx, seen: Set<ts.Node>): 
         parent.right === chain &&
         parent.operatorToken.kind === ts.SyntaxKind.EqualsToken) ||
       ts.isReturnStatement(parent) ||
-      (ts.isArrowFunction(parent) && parent.body === chain) ||
-      (ts.isPropertyAssignment(parent) && parent.initializer === chain) ||
-      ts.isShorthandPropertyAssignment(parent) ||
-      ts.isArrayLiteralExpression(parent)
+      (ts.isArrowFunction(parent) && parent.body === chain)
     );
   });
+}
+
+/**
+ * Whether the literal holding a node (the outermost of nested object and array literals) is an argument of a call or
+ * `new` of the standard library or a package, handed no project code otherwise.
+ */
+function literalHandedToLibrary(node: ts.Node, ctx: Ctx, seen: Set<ts.Node>): boolean {
+  let literal: ts.Node = node;
+
+  while (
+    ts.isPropertyAssignment(literal) ||
+    ts.isShorthandPropertyAssignment(literal) ||
+    ts.isObjectLiteralExpression(literal) ||
+    ts.isArrayLiteralExpression(literal) ||
+    valueWrapper(literal)
+  ) {
+    const parent = literal.parent;
+
+    if (
+      !(
+        ts.isPropertyAssignment(parent) ||
+        ts.isShorthandPropertyAssignment(parent) ||
+        ts.isObjectLiteralExpression(parent) ||
+        ts.isArrayLiteralExpression(parent) ||
+        valueWrapper(parent)
+      )
+    )
+      break;
+    literal = parent;
+  }
+  const call = literal.parent;
+
+  if (
+    !call ||
+    !(ts.isCallExpression(call) || ts.isNewExpression(call)) ||
+    !(call.arguments ?? []).some((argument) => argument === literal)
+  )
+    return false;
+  const callee = skipValueWrappers(call.expression);
+  const name = ts.isPropertyAccessExpression(callee) ? callee.name : callee;
+
+  return (
+    calleeKind(name, ctx) === 'external' &&
+    (call.arguments ?? []).every(
+      (argument) => argument === literal || !mayBeProjectValue(argument, ctx, seen),
+    )
+  );
 }
 
 /** An object or array literal, or an instance made with `new`: something members can be put in. */

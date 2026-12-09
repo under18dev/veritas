@@ -2468,4 +2468,78 @@ describe('test contexts and ordinary helpers', () => {
     for (const name of ['shadowed', 'untouched', 'Object.assign of other names'])
       expect(asserted(name), name).toBe(true);
   });
+
+  it('takes a call of a local function as inert only when nothing it reaches is project code', () => {
+    const root = tempProject({
+      'src/svc.ts':
+        'export const svc = { toJSON() { return 1; }, toString() { return "1"; } };\nexport const count = () => 1;\n',
+      'test/local.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc, count } from '../src/svc';
+        function local1() { return \`\${svc}\`; }
+        function local2() { return JSON.stringify(svc); }
+        const inner = () => String(svc);
+        const outer = () => inner();
+        const mk = () => [1, 2];
+        function chk(x) { expect(x).toBe('1'); }
+        test('template in a local', () => { chk(local1()); });
+        test('stringify in a local', () => { chk(local2()); });
+        test('through another local', () => { chk(outer()); });
+        test('pure local', () => { chk(mk()); });
+        test('project call', () => { chk(count()); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of ['template in a local', 'stringify in a local', 'through another local'])
+      expect(byName(tests, name).suspicions, name).toContain('opaque_call');
+    for (const name of ['pure local', 'project call'])
+      expect(byName(tests, name).suspicions, name).not.toContain('opaque_call');
+  });
+
+  it('follows a container that escapes through a shorthand property', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/shorthand.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        const holder: any = {};
+        const box = { holder };
+        box.holder.svc = svc;
+        const plain: any = { n: 1 };
+        function check(o) { expect(o.price(1)).toBe(2); }
+        test('shorthand escape', () => { check(holder.svc); });
+        test('plain container', () => { check(plain.n); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    expect(byName(tests, 'shorthand escape').suspicions).toContain('opaque_call');
+    expect(byName(tests, 'plain container').suspicions).not.toContain('opaque_call');
+  });
+
+  it('takes only the global eval and Function for code made from a string', () => {
+    const body = (name: string) =>
+      `test('${name}', () => { expect(require('../src/svc').value(1)).toBe(2); });`;
+    const root = tempProject({
+      'src/svc.js': 'exports.value = (n) => n + 1;\n',
+      'test/method.test.js': `const parser = { eval: (x) => x };\nparser.eval(1);\n${body('method named eval')}`,
+      'test/local.test.js': `test('local Function', () => { function Function() { return 1; } Function(); expect(require('../src/svc').value(1)).toBe(2); });`,
+      'test/global.test.js': `eval('1');\n${body('global eval')}`,
+      'test/member.test.js': `globalThis.eval('1');\n${body('eval of the global object')}`,
+      'test/new.test.js': `new Function('return 1')();\n${body('new Function')}`,
+    });
+    const { tests } = inventoryTests({
+      recognition: jest.recognition,
+      root,
+      config: VeritasConfig.parse({ analysis: { testInclude: ['test/*.test.js'] } }),
+    });
+    const asserted = (name: string) => byName(tests, name).targetCalls.some((call) => call.asserted);
+
+    for (const name of ['method named eval', 'local Function']) expect(asserted(name), name).toBe(true);
+    for (const name of ['global eval', 'eval of the global object', 'new Function']) {
+      expect(asserted(name), name).toBe(false);
+      expect(byName(tests, name).suspicions, name).toContain('opaque_call');
+    }
+  });
 });
