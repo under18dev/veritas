@@ -11096,8 +11096,13 @@ function nameRebound(identifier: ts.Identifier): boolean {
 
       if (!ts.isIdentifier(value) || depth > ALIAS_DEPTH) return false;
 
-      if (GLOBAL_OBJECTS.has(value.text)) return true;
-      const declaration = runnerChecker?.getSymbolAtLocation(value)?.valueDeclaration;
+      const symbol = runnerChecker?.getSymbolAtLocation(value);
+      const declarations = symbol?.declarations ?? [];
+
+      // The global object itself: not a local of that name (`const globalThis = {}` in some scope).
+      if (GLOBAL_OBJECTS.has(value.text))
+        return declarations.every((declaration) => ambientDeclaration(declaration));
+      const declaration = symbol?.valueDeclaration;
 
       return (
         declaration !== undefined &&
@@ -12223,8 +12228,9 @@ function projectValueCalledThroughParameter(node: Invocation, body: ts.Node, ctx
 
 /**
  * Whether evaluating an expression reads a member that may run project code: a member of a value that may be project
- * code, unless the read is shown to be a plain data read (see `plainMemberRead`). Calls are not counted here (a
- * method read to be called is part of the call), nor what functions written in it do.
+ * code, unless the read is shown to be a plain data read (see `plainMemberRead`), or turns such a value into a
+ * primitive (see `coercedOperands`). Calls are not counted here (a method read to be called is part of the call), nor
+ * what functions written in it do.
  */
 function memberReadsMayRun(expression: ts.Expression, ctx: Ctx): boolean {
   const visit = (node: ts.Node): boolean => {
@@ -12238,10 +12244,66 @@ function memberReadsMayRun(expression: ts.Expression, ctx: Ctx): boolean {
     )
       return true;
 
+    // A value turned into a primitive (`+svc`, `${svc}`, `svc + 1`, `String(svc)`) runs its `valueOf`, `toString` or
+    // `Symbol.toPrimitive`, which may be project code.
+    if (coercedOperands(node).some((operand) => coercesProjectValue(operand, ctx))) return true;
+
     return ts.forEachChild(node, visit) ?? false;
   };
 
   return visit(expression);
+}
+
+/** The operands an expression turns into primitives: of unary `+`, `-`, `~`, arithmetic, comparison, `==`, a template. */
+function coercedOperands(node: ts.Node): ts.Expression[] {
+  if (
+    ts.isPrefixUnaryExpression(node) &&
+    (node.operator === ts.SyntaxKind.PlusToken ||
+      node.operator === ts.SyntaxKind.MinusToken ||
+      node.operator === ts.SyntaxKind.TildeToken)
+  )
+    return [node.operand];
+
+  if (ts.isBinaryExpression(node)) {
+    const operator = node.operatorToken.kind;
+    const nullish = (each: ts.Expression) => {
+      const value = skipValueWrappers(each);
+
+      return (
+        value.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(value) && value.text === 'undefined')
+      );
+    };
+
+    if (operator === ts.SyntaxKind.EqualsEqualsToken || operator === ts.SyntaxKind.ExclamationEqualsToken)
+      return nullish(node.left) || nullish(node.right) ? [] : [node.left, node.right];
+
+    // `instanceof` reads no primitive of its left; its right runs `Symbol.hasInstance`.
+    if (operator === ts.SyntaxKind.InstanceOfKeyword) return [node.right];
+
+    if (
+      PLAIN_OPERATORS.has(operator) &&
+      operator !== ts.SyntaxKind.EqualsEqualsEqualsToken &&
+      operator !== ts.SyntaxKind.ExclamationEqualsEqualsToken
+    )
+      return [node.left, node.right];
+  }
+
+  if (ts.isTemplateExpression(node)) return node.templateSpans.map((span) => span.expression);
+
+  // `String(svc)`, `Number(svc)`, `BigInt(svc)`.
+  if (ts.isCallExpression(node)) {
+    const callee = skipParens(node.expression);
+
+    if (ts.isIdentifier(callee) && ['String', 'Number', 'BigInt'].includes(callee.text))
+      return [...node.arguments];
+  }
+
+  return [];
+}
+
+/** Whether coercing an operand may run project code: it may be project code and is not shown to be a primitive. */
+function coercesProjectValue(operand: ts.Expression, ctx: Ctx): boolean {
+  return !primitiveType(ctx.checker.getTypeAtLocation(operand)) && mayBeProjectValue(operand, ctx, new Set());
 }
 
 /**
@@ -15556,7 +15618,15 @@ function requiredBinding(declaration: ts.Declaration): 'runner' | 'unknown' | un
     return undefined;
   const loaded = requiredModule(holder.initializer);
 
-  if (loaded === undefined) return undefined;
+  if (loaded === undefined) {
+    // `require(name)` with a name that is not written out: the module it loads is not known.
+    let call: ts.Expression = skipValueWrappers(holder.initializer);
+
+    while (ts.isPropertyAccessExpression(call) || ts.isElementAccessExpression(call))
+      call = skipValueWrappers(call.expression);
+
+    return ts.isCallExpression(call) && requireFunction(call.expression) ? 'unknown' : undefined;
+  }
 
   if (!/^[./]/.test(loaded)) return 'runner';
   // `require('./setup').expect`: the member read.

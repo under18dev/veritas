@@ -2221,6 +2221,27 @@ describe('test contexts and ordinary helpers', () => {
       'test/untouched.test.js': `
         test('untouched', () => { expect(require('../src/svc').value(1)).toBe(2); });
       `,
+      'test/computed.test.js': `
+        test('computed require', () => {
+          const name = '@jest/' + 'globals';
+          const { expect } = require(name);
+          expect(require('../src/svc').value(1)).toBe(2);
+        });
+      `,
+      'test/shadowed.test.js': `
+        test('shadowed require', () => {
+          function require() { return { expect: () => ({ toBe() {} }) }; }
+          const { expect } = require('@jest/globals');
+          expect(1).toBe(1);
+        });
+      `,
+      'test/reassigned.test.js': `
+        test('reassigned let', () => {
+          let { expect } = require('@jest/globals');
+          expect = () => ({ toBe() {} });
+          expect(module.require('../src/svc').value(1)).toBe(2);
+        });
+      `,
     });
     const { tests } = inventoryTests({
       recognition: jest.recognition,
@@ -2235,6 +2256,12 @@ describe('test contexts and ordinary helpers', () => {
     // Not shown to be a package's: it may assert or not.
     expect(byName(tests, 'relative require').suspicions).toContain('opaque_call');
     expect(byName(tests, 'relative require').suspicions).not.toContain('no_assertion');
+    // A module name not written out: not known, never no assertion.
+    expect(byName(tests, 'computed require').suspicions).toContain('opaque_call');
+    expect(byName(tests, 'computed require').suspicions).not.toContain('no_assertion');
+    // A local `require`, or a binding written again, is not the runner's.
+    for (const name of ['shadowed require', 'reassigned let'])
+      expect(byName(tests, name).assertionCount, name).toBe(0);
   });
 
   it('takes a table row for what the table holds', () => {
@@ -2280,5 +2307,58 @@ describe('test contexts and ordinary helpers', () => {
 
     expect(byName(tests, 'mapped').suspicions).not.toContain('opaque_call');
     expect(byName(tests, 'handed').suspicions).toContain('opaque_call');
+  });
+
+  it('keeps a coercion of a project value while evaluating a helper argument opaque', () => {
+    const root = tempProject({
+      'src/svc.ts': 'export const svc = { valueOf() { return 2; }, toString() { return "2"; } };\n',
+      'test/coerce.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        const n = 2;
+        function check(x) { expect(x).toBe(2); }
+        test('unary plus', () => { check(+(svc as any)); });
+        test('arithmetic', () => { check((svc as any) * 1); });
+        test('template', () => { check(\`\${svc}\`); });
+        test('String call', () => { check(String(svc)); });
+        test('loose equality', () => { check((svc as any) == 2); });
+        test('primitive arithmetic', () => { check(n * 1); });
+        test('null comparison', () => { check(svc == null); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of ['unary plus', 'arithmetic', 'template', 'String call', 'loose equality'])
+      expect(byName(tests, name).suspicions, name).toContain('opaque_call');
+    for (const name of ['primitive arithmetic', 'null comparison'])
+      expect(byName(tests, name).suspicions, name).not.toContain('opaque_call');
+  });
+
+  it('takes a local named like the global object for no write of a global', () => {
+    const declare =
+      'declare global { var expect: (v: unknown) => { toBe(x: unknown): void }; var test: (n: string, f: () => void) => void }\n';
+    const file = (body: string) => `
+      import { value } from '../src/svc';
+      ${declare}
+      ${body}
+    `;
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/shadow.test.ts': file(`
+        function unused() { const globalThis = { expect: null as any }; globalThis.expect = () => {}; return globalThis; }
+        function aliased() { const window = {} as any; const g = window; g.expect = () => {}; return g; }
+        test('shadowed global object', () => { expect(value(1)).toBe(2); });
+      `),
+      'test/real.test.ts': file(`
+        const g: any = globalThis;
+        g.expect = () => ({ toBe() {} });
+        test('real global write', () => { expect(value(1)).toBe(2); });
+      `),
+    });
+    const { tests } = inventory(root, jest.recognition);
+    const asserted = (name: string) => byName(tests, name).targetCalls.some((call) => call.asserted);
+
+    expect(asserted('shadowed global object')).toBe(true);
+    expect(asserted('real global write')).toBe(false);
   });
 });
