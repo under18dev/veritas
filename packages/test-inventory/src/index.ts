@@ -11140,6 +11140,16 @@ function globalWrites(source: ts.SourceFile): { plain: Set<string>; global: Set<
       )
         found.escaped = true;
 
+      // The global `eval` or `Function` named anywhere else (`const e = eval`, `Reflect.apply(eval, …)`,
+      // `eval.call(…)`, `globalThis.Function` read): it may be called later in a way not followed.
+      if (
+        (ts.isIdentifier(node) ||
+          ts.isPropertyAccessExpression(node) ||
+          ts.isElementAccessExpression(node)) &&
+        globalCodeFromString(node, globalObject)
+      )
+        found.escaped = true;
+
       // `Object.defineProperty(globalThis, 'expect', …)`, `Reflect.defineProperty(…)`.
       if (ts.isCallExpression(node)) {
         const callee = skipParens(node.expression);
@@ -11326,6 +11336,86 @@ function assignedKeys(call: ts.CallExpression): string[] | undefined {
   }
 
   return keys;
+}
+
+/**
+ * Whether a node names the global `eval` or `Function` as a value: the name itself where nothing local declares it
+ * (not a property name, a declared name or a type), or that member of the global object. Destructured from the global
+ * object (`const { eval: ev } = globalThis`) counts through the key.
+ */
+function globalCodeFromString(
+  node: ts.Identifier | ts.PropertyAccessExpression | ts.ElementAccessExpression,
+  globalObject: (expression: ts.Expression) => boolean,
+): boolean {
+  const dynamic = (name: string | undefined) => name === 'Function' || name === 'eval';
+
+  if (!ts.isIdentifier(node)) return dynamic(memberName(node)) && globalObject(node.expression);
+
+  if (!dynamic(node.text) || inTypePosition(node)) return false;
+  const parent = node.parent;
+
+  // `const { eval: ev } = globalThis`: the key read from the global object.
+  if (ts.isBindingElement(parent) && (parent.propertyName ?? parent.name) === node) {
+    const holder = parent.parent.parent;
+
+    return (
+      ts.isVariableDeclaration(holder) && holder.initializer !== undefined && globalObject(holder.initializer)
+    );
+  }
+
+  if (
+    (ts.isPropertyAccessExpression(parent) && parent.name === node) ||
+    ((ts.isPropertyAssignment(parent) ||
+      ts.isMethodDeclaration(parent) ||
+      ts.isPropertyDeclaration(parent) ||
+      ts.isFunctionDeclaration(parent) ||
+      ts.isVariableDeclaration(parent) ||
+      ts.isParameter(parent)) &&
+      (parent as ts.NamedDeclaration).name === node) ||
+    comparedOnly(node)
+  )
+    return false;
+
+  return globalName(node);
+}
+
+/**
+ * Whether a value is only compared or checked against, never handed on to be called: the operand of `typeof`, of a
+ * comparison or the right of `instanceof`, or an argument of an assertion (`expect.any(Function)`,
+ * `expect(f).toBeInstanceOf(Function)`).
+ */
+function comparedOnly(node: ts.Expression): boolean {
+  let use: ts.Node = node;
+
+  while (valueWrapper(use.parent)) use = use.parent;
+  const parent = use.parent;
+
+  if (ts.isTypeOfExpression(parent)) return true;
+
+  if (ts.isBinaryExpression(parent))
+    return [
+      ts.SyntaxKind.EqualsEqualsEqualsToken,
+      ts.SyntaxKind.ExclamationEqualsEqualsToken,
+      ts.SyntaxKind.EqualsEqualsToken,
+      ts.SyntaxKind.ExclamationEqualsToken,
+      ts.SyntaxKind.InstanceOfKeyword,
+    ].includes(parent.operatorToken.kind);
+
+  if (!ts.isCallExpression(parent) || !parent.arguments.some((argument) => argument === use)) return false;
+  // Read by name only: whether the name is the runner's is decided from these writes, which this is part of.
+  let root: ts.Expression = parent.expression;
+
+  while (
+    ts.isPropertyAccessExpression(root) ||
+    ts.isElementAccessExpression(root) ||
+    ts.isCallExpression(root)
+  )
+    root = skipParens(root.expression);
+
+  return (
+    ts.isIdentifier(root) &&
+    (runner.expect.has(root.text) || runner.assertObjects.has(root.text) || root.text === 'assert')
+  );
 }
 
 /**
@@ -13267,9 +13357,10 @@ function identifierMayBeProject(identifier: ts.Identifier, ctx: Ctx, seen: Set<t
 
       return (
         mayBeProjectValue(declaration.initializer, ctx, seen) ||
-        // A container made here (`{}`, `[]`, `new Map()`) may be given project code later.
+        // A container (made here, by a factory, or read from somewhere) may be given project code later. A function
+        // written here is judged by what it names.
         (ts.isIdentifier(declaration.name) &&
-          container(declaration.initializer) &&
+          !isFunction(skipValueWrappers(declaration.initializer)) &&
           storesProjectValue(declaration.name, ctx, seen))
       );
     }
@@ -13287,7 +13378,13 @@ function identifierMayBeProject(identifier: ts.Identifier, ctx: Ctx, seen: Set<t
  * a call with one (`Object.assign(holder, { svc })`) or to project code. A container that escapes under another name
  * (`const alias = holder`, returned, put in a literal) may be given anything there, so it counts too.
  */
-function storesProjectValue(name: ts.Identifier, ctx: Ctx, seen: Set<ts.Node>): boolean {
+function storesProjectValue(
+  name: ts.Identifier,
+  ctx: Ctx,
+  seen: Set<ts.Node>,
+  // The type of the container itself, when `name` is a parameter it is handed to.
+  held?: ts.Type,
+): boolean {
   const { checker } = ctx;
   const symbol = checker.getSymbolAtLocation(name);
 
@@ -13344,7 +13441,7 @@ function storesProjectValue(name: ts.Identifier, ctx: Ctx, seen: Set<ts.Node>): 
       ts.isShorthandPropertyAssignment(parent) ||
       ts.isArrayLiteralExpression(parent)
     )
-      return !literalHandedToLibrary(parent, ctx, seen);
+      return !literalHandedToLibrary(parent, ctx, seen, held ?? checker.getTypeAtLocation(node));
 
     // Escaped under another name (`const alias = holder`, `x = holder`, returned, put in a literal): what is written
     // through that is not followed.
@@ -13363,7 +13460,12 @@ function storesProjectValue(name: ts.Identifier, ctx: Ctx, seen: Set<ts.Node>): 
  * Whether the literal holding a node (the outermost of nested object and array literals) is an argument of a call or
  * `new` of the standard library or a package, handed no project code otherwise.
  */
-function literalHandedToLibrary(node: ts.Node, ctx: Ctx, seen: Set<ts.Node>): boolean {
+function literalHandedToLibrary(
+  node: ts.Node,
+  ctx: Ctx,
+  seen: Set<ts.Node>,
+  held: ts.Type | undefined,
+): boolean {
   let literal: ts.Node = node;
 
   while (
@@ -13397,22 +13499,73 @@ function literalHandedToLibrary(node: ts.Node, ctx: Ctx, seen: Set<ts.Node>): bo
     return false;
   const callee = skipValueWrappers(call.expression);
   const name = ts.isPropertyAccessExpression(callee) ? callee.name : callee;
+  const qualified =
+    ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression)
+      ? `${callee.expression.text}.${callee.name.text}`
+      : ts.isIdentifier(callee)
+        ? callee.text
+        : undefined;
+  const index = [...(call.arguments ?? [])].findIndex((argument) => argument === literal);
 
-  return (
-    calleeKind(name, ctx) === 'external' &&
-    (call.arguments ?? []).every(
-      (argument) => argument === literal || !mayBeProjectValue(argument, ctx, seen),
-    )
+  // Only functions of the standard library known to read what they are given and keep none of it: a collection, a
+  // promise, a mutator or a package may keep it, and what is written through it later is not followed.
+  if (
+    qualified === undefined ||
+    calleeKind(name, ctx) !== 'external' ||
+    !(ts.isCallExpression(call)
+      ? COPYING_CALLS.has(qualified)
+      : COPYING_CONSTRUCTORS.get(qualified) === index)
+  )
+    return false;
+
+  // A body a request or response is given as a stream is kept; any other body is copied.
+  if (ts.isNewExpression(call) && (qualified === 'Request' || qualified === 'Response')) {
+    const property =
+      node.parent && ts.isObjectLiteralExpression(node.parent) && node.parent.parent === call
+        ? node
+        : undefined;
+    const key =
+      property && (ts.isPropertyAssignment(property) || ts.isShorthandPropertyAssignment(property))
+        ? property.name.getText()
+        : undefined;
+
+    if (key !== 'body' && key !== 'headers' && key !== 'method') return false;
+
+    if (key === 'body' && (held === undefined || mayBeStream(held))) return false;
+  }
+
+  return (call.arguments ?? []).every(
+    (argument) => argument === literal || !mayBeProjectValue(argument, ctx, seen),
   );
 }
 
-/** An object or array literal, or an instance made with `new`: something members can be put in. */
-function container(initializer: ts.Expression): boolean {
-  const value = skipValueWrappers(initializer);
+/** Calls of the standard library that read the values they are given and keep none of them. */
+const COPYING_CALLS = new Set([
+  'JSON.stringify',
+  'String',
+  'Number',
+  'Object.keys',
+  'Object.values',
+  'Object.entries',
+  'structuredClone',
+  'Array.isArray',
+]);
+/** Constructors of the standard library that copy the init they are given, with the argument it is at. */
+const COPYING_CONSTRUCTORS = new Map([
+  ['Request', 1],
+  ['Response', 1],
+  ['Headers', 0],
+  ['URL', 0],
+  ['URLSearchParams', 0],
+]);
 
-  return (
-    ts.isObjectLiteralExpression(value) || ts.isArrayLiteralExpression(value) || ts.isNewExpression(value)
-  );
+/** Whether a value may be a stream (kept by a request or response it is the body of): any type not shown otherwise. */
+function mayBeStream(type: ts.Type): boolean {
+  if (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return true;
+
+  if (type.isUnion()) return type.types.some(mayBeStream);
+
+  return /Stream/.test(type.getSymbol()?.getName() ?? '');
 }
 
 /**
@@ -13468,7 +13621,7 @@ function calleeMayStore(
     if (seen.has(parameter)) return false;
     seen.add(parameter);
 
-    return storesProjectValue(parameter.name, ctx, seen);
+    return storesProjectValue(parameter.name, ctx, seen, ctx.checker.getTypeAtLocation(argument));
   });
 }
 

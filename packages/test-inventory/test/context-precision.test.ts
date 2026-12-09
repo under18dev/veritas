@@ -2542,4 +2542,111 @@ describe('test contexts and ordinary helpers', () => {
       expect(byName(tests, name).suspicions, name).toContain('opaque_call');
     }
   });
+
+  it('takes a container kept by the standard library as escaping, and one only copied as not', () => {
+    const root = tempProject({
+      'src/svc.ts': `${SERVICE}export function fill(m: any) { for (const v of m.values?.() ?? m) v.holder.svc = svc; }\n`,
+      'test/kept.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        function check(o) { expect(o.price(1)).toBe(2); }
+        const h1: any = {};
+        const map = new Map();
+        map.set('k', { holder: h1 });
+        const h2: any = {};
+        const arr: any[] = [];
+        arr.push({ holder: h2 });
+        const h3: any = {};
+        const made = new Map([['k', { holder: h3 }]]);
+        const h4: any = {};
+        const promised = Promise.resolve({ holder: h4 });
+        const headers: any = {};
+        const request = new Request('http://localhost/', { method: 'POST', headers });
+        test('map.set', () => { check(h1.svc); });
+        test('push', () => { check(h2.svc); });
+        test('new Map', () => { check(h3.svc); });
+        test('Promise.resolve', () => { check(h4.svc); });
+        test('copied by a request', () => { check(headers.svc); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of ['map.set', 'push', 'new Map', 'Promise.resolve'])
+      expect(byName(tests, name).suspicions, name).toContain('opaque_call');
+    expect(byName(tests, 'copied by a request').suspicions).not.toContain('opaque_call');
+  });
+
+  it('takes any reference to the global eval or Function for code made from a string', () => {
+    const body = (name: string) =>
+      `test('${name}', () => { expect(require('../src/svc').value(1)).toBe(2); });`;
+    const root = tempProject({
+      'src/svc.js': 'exports.value = (n) => n + 1;\n',
+      'test/alias.test.js': `const e = eval;\n${body('alias of eval')}`,
+      'test/reflect.test.js': `Reflect.apply(eval, null, ['1']);\n${body('Reflect.apply')}`,
+      'test/call.test.js': `eval.call(null, '1');\n${body('eval.call')}`,
+      'test/destructured.test.js': `const { eval: ev } = globalThis;\n${body('destructured eval')}`,
+      'test/function.test.js': `const F = Function;\n${body('alias of Function')}`,
+      'test/plain.test.js': `const parser = { eval: 1 };\n${body('property named eval')}`,
+    });
+    const { tests } = inventoryTests({
+      recognition: jest.recognition,
+      root,
+      config: VeritasConfig.parse({ analysis: { testInclude: ['test/*.test.js'] } }),
+    });
+    const asserted = (name: string) => byName(tests, name).targetCalls.some((call) => call.asserted);
+
+    for (const name of [
+      'alias of eval',
+      'Reflect.apply',
+      'eval.call',
+      'destructured eval',
+      'alias of Function',
+    ]) {
+      expect(asserted(name), name).toBe(false);
+      expect(byName(tests, name).suspicions, name).toContain('opaque_call');
+    }
+    expect(asserted('property named eval')).toBe(true);
+  });
+
+  it('follows member writes to a container a factory makes', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/factory.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        function make(): any { return {}; }
+        const holder = make();
+        holder.svc = svc;
+        const plain = make();
+        plain.n = 1;
+        function check(o) { expect(o.svc.price(1)).toBe(2); }
+        test('project write', () => { check(holder); });
+        test('plain write', () => { check(plain); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    expect(byName(tests, 'project write').suspicions).toContain('opaque_call');
+    expect(byName(tests, 'plain write').suspicions).not.toContain('opaque_call');
+  });
+
+  it('takes a global Function only checked against for no code made from a string', () => {
+    const root = tempProject({
+      'src/svc.js': 'exports.value = (n) => n + 1;\n',
+      'test/checked.test.js': `
+        test('checked against Function', () => {
+          expect(require('../src/svc').value).toEqual(expect.any(Function));
+          expect(typeof Function).toBe('function');
+          expect(require('../src/svc').value(1)).toBe(2);
+        });
+      `,
+    });
+    const { tests } = inventoryTests({
+      recognition: jest.recognition,
+      root,
+      config: VeritasConfig.parse({ analysis: { testInclude: ['test/*.test.js'] } }),
+    });
+
+    expect(byName(tests, 'checked against Function').targetCalls.some((call) => call.asserted)).toBe(true);
+  });
 });
