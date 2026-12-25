@@ -3478,4 +3478,73 @@ describe('test contexts and ordinary helpers', () => {
     for (const name of ['array push', 'array sort', 'method of the same name'])
       expect.soft(byName(tests, name).suspicions, name).toContain('opaque_call');
   });
+
+  it('takes a helper that reads its arguments as writing to what it is handed', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/arguments-fill.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        function check(o) { expect(o.price(1)).toBe(2); }
+        function fill(h) { arguments[0].svc = svc; }
+        const viaArguments: any = {};
+        fill(viaArguments);
+        function keep(h) { h.n = 1; }
+        const plain: any = {};
+        keep(plain);
+        test('helper writing through arguments', () => { check(viaArguments.svc); });
+        test('helper writing a primitive', () => { check(plain.svc); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    expect.soft(byName(tests, 'helper writing through arguments').suspicions).toContain('opaque_call');
+    expect.soft(byName(tests, 'helper writing a primitive').suspicions).not.toContain('opaque_call');
+  });
+
+  it('keeps a helper whose parameter default calls project code opaque', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/default-call.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        function check(n = svc.price(1)) { expect(n).toBe(2); }
+        function pattern({ n = svc.price(1) }: any = {}) { expect(n).toBe(2); }
+        function literal(n = 1) { expect(n).toBe(1); }
+        let absent: any;
+        test('project call in a default', () => { check(absent); });
+        test('project call in a pattern default', () => { pattern({}); });
+        test('literal default', () => { literal(absent); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of ['project call in a default', 'project call in a pattern default'])
+      expect.soft(byName(tests, name).suspicions, name).toContain('opaque_call');
+    expect.soft(byName(tests, 'literal default').suspicions).not.toContain('opaque_call');
+  });
+
+  it('takes a callback given the collection and a method result written to as side-effect writes', () => {
+    const root = tempProject({
+      'src/app.ts': 'export class App { on(handler: () => void) { handler(); } }\n',
+      'test/receiver.test.ts': `
+        import { expect, it } from 'vitest';
+        import { App } from '../src/app';
+        const all = [1];
+        const groups = new Map([['a', [1]]]);
+        const read = [1];
+        new App().on(() => { all.forEach((v, i, list) => { list.push(2); }); });
+        new App().on(() => { groups.get('a')!.push(2); });
+        new App().on(() => { read.forEach((v) => { void v; }); });
+        it('callback given the receiver', () => { expect(all).toEqual([1, 2]); });
+        it('written through a method result', () => { expect(groups.get('a')).toEqual([1, 2]); });
+        it('read-only callback', () => { expect(read).toEqual([1]); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of ['callback given the receiver', 'written through a method result'])
+      expect.soft(byName(tests, name).suspicions, name).toContain('opaque_call');
+    expect.soft(byName(tests, 'read-only callback').suspicions).not.toContain('opaque_call');
+  });
 });

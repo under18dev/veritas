@@ -4810,7 +4810,7 @@ function helperInfo(body: ts.Node, ctx: Ctx): CallInfo {
   const info: CallInfo = {
     targets: [...bySymbol.values()],
     helperAsserts: analysis.assertions.length > 0 || analysis.helperAsserts,
-    opaque: analysis.opaque,
+    opaque: analysis.opaque || defaultsMayRunProject(body.parent, ctx),
     ...(analysis.assertionsUnknown ? { assertionsUnknown: true } : {}),
     observesDocument: analysis.observesDocument,
   };
@@ -4861,6 +4861,39 @@ function importsRunnerRuntime(source: ts.SourceFile): boolean {
 }
 
 /** The body of the function a call invokes, when that function is test code inside the root. */
+/**
+ * Whether a parameter default of a helper (also one inside a destructured parameter) may run project code when it is
+ * used: a call in it of project code, of a local function that reaches any, or of the standard library or a package
+ * handed a value that may be project code (`function check(n = svc.price(1))`). Its body is read apart from them.
+ */
+function defaultsMayRunProject(fn: ts.Node, ctx: Ctx): boolean {
+  if (!isFunctionLike(fn)) return false;
+  const defaults = fn.parameters.flatMap((parameter) => [
+    ...(parameter.initializer ? [parameter.initializer] : []),
+    ...(ts.isIdentifier(parameter.name) ? [] : patternDefaults(parameter.name)),
+  ]);
+
+  return defaults.some((initializer) =>
+    [initializer, ...descendants(initializer)].some((node) => {
+      if (ts.isTaggedTemplateExpression(node)) return true;
+
+      if (!ts.isCallExpression(node) && !ts.isNewExpression(node)) return false;
+      const callee = skipValueWrappers(node.expression);
+      const kind = calleeKind(ts.isPropertyAccessExpression(callee) ? callee.name : callee, ctx);
+
+      if (kind === 'local') return false;
+
+      return (
+        kind !== 'external' ||
+        (ts.isPropertyAccessExpression(callee) && mayBeProjectValue(callee.expression, ctx, new Set())) ||
+        (node.arguments ?? []).some((argument) =>
+          mayBeProjectValue(ts.isSpreadElement(argument) ? argument.expression : argument, ctx, new Set()),
+        )
+      );
+    }),
+  );
+}
+
 function helperBody(node: Invocation, ctx: Ctx): ts.Node | undefined {
   return helperBodyOf(calleeOf(node), ctx);
 }
@@ -12002,16 +12035,32 @@ function assertionReadsProjectSideEffect(
       // A method of a primitive (`hit.toUpperCase()`): a primitive cannot change, so nothing is written.
       if (primitiveType(checker.getTypeAtLocation(target))) return undefined;
 
-      // Nor does a method of the standard library's collections that only reads (`values.includes(1)`).
-      if (readOnlyCollectionMethod(skipParens(node.expression) as ts.PropertyAccessExpression, checker))
+      // Nor does a method of the standard library's collections that only reads (`values.includes(1)`), unless a
+      // callback it is handed may be given the collection itself (`values.forEach((v, i, all) => all.push(x))`).
+      if (
+        readOnlyCollectionMethod(skipParens(node.expression) as ts.PropertyAccessExpression, checker) &&
+        node.arguments.every(
+          (argument) =>
+            !callbackMayGetReceiver(
+              argument,
+              checker,
+              CALLBACK_METHODS.has((skipParens(node.expression) as ts.PropertyAccessExpression).name.text),
+            ),
+        )
+      )
         return undefined;
     }
 
     if (target === undefined) return undefined;
     let root = skipValueWrappers(target);
 
-    // `(state as Ctx).called = true`: through casts at any step of the member chain.
-    while (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root))
+    // `(state as Ctx).called = true`: through casts at any step of the member chain, and what a method gives back
+    // (`values.get('a').push(x)`), which may be part of it.
+    while (
+      ts.isPropertyAccessExpression(root) ||
+      ts.isElementAccessExpression(root) ||
+      ts.isCallExpression(root)
+    )
       root = skipValueWrappers(root.expression);
 
     return ts.isIdentifier(root) ? root : undefined;
@@ -13975,6 +14024,49 @@ const READ_ONLY_METHODS = new Map([
 ]);
 
 /**
+ * Whether an argument of a collection method may be a callback given the collection itself (the third parameter of
+ * `forEach`, `map` or `filter`): any function but one written in place with fewer parameters, no rest and no
+ * `arguments`.
+ */
+function callbackMayGetReceiver(
+  argument: ts.Expression,
+  checker: ts.TypeChecker,
+  // Whether the method takes a callback, so that a value of a type not known may be one.
+  takesCallback: boolean,
+): boolean {
+  const value = skipValueWrappers(argument);
+
+  if (isFunctionLike(value))
+    return (
+      value.parameters.length >= 3 ||
+      value.parameters.some((each) => each.dotDotDotToken) ||
+      readsArguments(value)
+    );
+  const type = checker.getTypeAtLocation(value);
+
+  return (
+    (takesCallback && (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) ||
+    type.getCallSignatures().length > 0
+  );
+}
+
+/** The methods of `READ_ONLY_METHODS` that call a callback they are handed. */
+const CALLBACK_METHODS = new Set([
+  'every',
+  'filter',
+  'find',
+  'findIndex',
+  'findLast',
+  'findLastIndex',
+  'flatMap',
+  'forEach',
+  'map',
+  'reduce',
+  'reduceRight',
+  'some',
+]);
+
+/**
  * Whether a member called is one of `READ_ONLY_METHODS`, declared by TypeScript's own library on that collection (or
  * its read-only form), not a method of the same name of another value.
  */
@@ -14036,7 +14128,8 @@ function calleeMayStore(
         ? skipValueWrappers(declaration.initializer)
         : declaration;
 
-    if (!isFunctionLike(fn)) return true;
+    // One reading its `arguments` (`arguments[0].svc = svc`) may write to whatever it is handed.
+    if (!isFunctionLike(fn) || readsArguments(fn)) return true;
     // A local function: what it does with the parameter it gets the container in, judged the same way. A rest or
     // destructured parameter, or none (`arguments`), may do anything.
     // Where it lands at run time, past spreads of known length (`fill(...[0, 0] as const, holder)`); after one of
