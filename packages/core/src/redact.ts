@@ -120,16 +120,28 @@ const KEYED_VALUE_WORDS = 4;
  * lines go (see `keyBodyLength`).
  */
 export function redactCutStart(text: string, env: NodeJS.ProcessEnv = process.env): string {
-  const end = KEY_END.exec(text);
-  const body = keyBodyLength(text);
-  let out =
-    end !== null && !KEY_BEGIN.test(text.slice(0, end.index))
-      ? `${REDACTED}${text.slice(end.index + end[0].length)}`
+  const secrets = secretValues(env);
+  // A cut inside a secret environment value leaves the text starting with the rest of it: dropped first, before a
+  // marker put at the start could hide it.
+  const rest = withoutSecretEnd(text, secrets);
+  const end = KEY_END.exec(rest);
+  const body = keyBodyLength(rest);
+  const out =
+    end !== null && !KEY_BEGIN.test(rest.slice(0, end.index))
+      ? `${REDACTED}${rest.slice(end.index + end[0].length)}`
       : body > 0
-        ? `${REDACTED}${text.slice(body)}`
-        : text.replace(new RegExp(`^\\s*\\S+(?:\\s+\\S+){0,${KEYED_VALUE_WORDS - 1}}`), '');
+        ? `${REDACTED}${rest.slice(body)}`
+        : rest.replace(new RegExp(`^\\s*\\S+(?:\\s+\\S+){0,${KEYED_VALUE_WORDS - 1}}`), '');
 
-  for (const value of secretValues(env))
+  // And again after the words are dropped, for a value whose end they ran into.
+  return withoutSecretEnd(out, secrets);
+}
+
+/** Text without the end of any of `secrets` it starts with (the rest of a value cut before the text). */
+function withoutSecretEnd(text: string, secrets: string[]): string {
+  let out = text;
+
+  for (const value of secrets)
     for (let length = Math.min(value.length - 1, out.length); length > 0; length--)
       if (out.startsWith(value.slice(-length))) {
         out = out.slice(length);

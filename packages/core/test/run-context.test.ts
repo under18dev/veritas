@@ -346,8 +346,34 @@ describe('output past maxOutputBytes', () => {
     const env = { API_TOKEN: 'hunter2 secret value is very long here' };
 
     expect(redactCutEnd('before hunter2 secret valu', env)).toBe('before ');
-    expect(redactCutStart('cret value is very long here after', env)).toBe(' after');
-    expect(redactCutStart('alue is very long here and more words', env)).toBe(' and more words');
+    // The rest of the value goes, then the first four words of what follows.
+    expect(redactCutStart('cret value is very long here after one two three four five', env)).toBe(
+      ' four five',
+    );
+    expect(redactCutStart('alue is very long here w1 w2 w3 w4 kept', env)).toBe(' kept');
+  });
+
+  it('drops the rest of a multi-line secret environment value that a key body or an END line starts', () => {
+    const cases: [string, string, string][] = [
+      // A value with a base64 line, cut before it: the rest starts like a key body.
+      [
+        'key body',
+        'prefix\nQUJDREVGR0hJSktMTU5PUA==\nsecret phrase with spaces',
+        'fix\nQUJDREVGR0hJSktMTU5PUA==\n',
+      ],
+      // A value holding the end of a key block, cut inside the key.
+      [
+        'END line',
+        'MIIBQUJDREVGR0hJSktM\n-----END RSA PRIVATE KEY-----\nsecret phrase with spaces',
+        'IBQUJDREVGR0hJSktM\n-----END RSA PRIVATE KEY-----\n',
+      ],
+    ];
+
+    for (const [label, value, start] of cases) {
+      const tail = `${start}secret phrase with spaces\nlater output`;
+
+      expect.soft(redactCutStart(tail, { API_TOKEN: value }), label).not.toContain('secret phrase');
+    }
   });
 
   it('leaves no value at the tail whose key the cut left in the head', async () => {
