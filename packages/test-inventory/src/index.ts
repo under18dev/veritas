@@ -2,6 +2,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { builtinModules } from 'node:module';
 import path from 'node:path';
 import {
+  logEvent,
   type MockCallRole,
   resolveInsideRoot,
   sha256,
@@ -104,11 +105,17 @@ interface RunnerApi {
   chainedModifiersWin: boolean;
   /** A registration without a title takes its function's name (Node). */
   functionTitles: boolean;
+  /** The runner hands its callbacks a test context (see `TestRunnerRecognition.testContext`). */
+  testContext: boolean;
   /** An option is set by any value but `false` and `undefined` (Node). */
   optionsSetUnlessFalse: boolean;
+  /** A todo test or suite still runs (Node). */
+  todoRuns: boolean;
   /** The export a default import of the runner's module stands for (`import test from 'node:test'`), if any. */
   defaultExport: string | undefined;
   beforeEach: Set<string>;
+  /** Hooks that run after each test (`afterEach`). */
+  afterEach: Set<string>;
   /** Hooks that run before a test: `beforeEach` and `beforeAll`. */
   setup: Set<string>;
   hooks: Set<string>;
@@ -144,9 +151,12 @@ function runnerApi(recognition: TestRunnerRecognition): RunnerApi {
     testOptions: recognition.testOptions === true,
     chainedModifiersWin: recognition.chainedModifiersWin === true,
     functionTitles: recognition.functionTitles === true,
+    todoRuns: recognition.todoRuns === true,
+    testContext: recognition.testContext === true,
     optionsSetUnlessFalse: recognition.optionsSetUnlessFalse === true,
     defaultExport: recognition.defaultExport,
     beforeEach: new Set(hooks.beforeEach),
+    afterEach: new Set(hooks.afterEach),
     setup: new Set([...hooks.beforeEach, ...hooks.beforeAll]),
     hooks: new Set([...hooks.beforeEach, ...hooks.beforeAll, ...hooks.afterEach, ...hooks.afterAll]),
     runtimeExports: new Set(recognition.runtimeExports),
@@ -187,6 +197,27 @@ let runner: RunnerApi = runnerApi({
  * The id of the test registered in `file` under `suitePath` and `name`. Registrations that share all three (the same
  * literal title twice, two `<dynamic test>`s, two anonymous callbacks) are told apart by `disambiguateTestIds`.
  */
+/** How many `const` aliases of a test context (`const c = t; const d = c`) assertion counting follows. */
+const ALIAS_DEPTH = 20;
+/** Rounds a fixpoint or worklist of the inventory runs by default; past them, what it decides is unknown. */
+const DEFAULT_ITERATION_LIMIT = 10_000;
+/**
+ * At most this many rounds for each fixpoint or worklist of the inventory; past it, what it decides is unknown. Set
+ * for the duration of one `inventoryTests` call from its `iterationLimit` option (calls are synchronous).
+ */
+let iterationLimit = DEFAULT_ITERATION_LIMIT;
+
+/** Record that a fixpoint or worklist stopped at the iteration limit; its result is then read as unknown. */
+function iterationCapHit(where: string): void {
+  logEvent(
+    'debug',
+    `test inventory: ${where} stopped after ${iterationLimit} iterations; its result is read as unknown`,
+    {
+      event: 'inventory-iteration-cap',
+    },
+  );
+}
+
 export function testId(file: string, suitePath: string[], name: string): string {
   return stableId('T', { file: file.split('\\').join('/'), suitePath, name });
 }
@@ -1057,7 +1088,14 @@ function loadsCode(source: ts.SourceFile): boolean {
   const seen = new Set<ts.SourceFile>([source]);
   const queue = [source];
 
-  for (let current = queue.shift(); current; current = queue.shift()) {
+  // Each module is queued once (`seen`); the cap guards the walk all the same, and stopping there may run code.
+  for (let current = queue.shift(), rounds = 0; current; current = queue.shift(), rounds++) {
+    if (rounds > iterationLimit) {
+      iterationCapHit('the walk of local modules for code they run');
+
+      return true;
+    }
+
     if (moduleRunsCode(current, strict)) return true;
 
     for (const specifier of localSpecifiers(current)) {
@@ -1152,7 +1190,12 @@ function reachedPackageCall(
   const seen = new Set<ts.SourceFile>([source]);
   const queue = [source];
 
-  for (let current = queue.shift(); current; current = queue.shift()) {
+  for (let current = queue.shift(), rounds = 0; current; current = queue.shift(), rounds++) {
+    if (rounds > iterationLimit) {
+      iterationCapHit('the walk of local modules for package calls');
+
+      return { unresolved: true };
+    }
     const own = packageCall(current).packageCall;
 
     if (own !== undefined)
@@ -1235,16 +1278,24 @@ export function inventoryTests(options: {
   config: VeritasConfig;
   recognition: TestRunnerRecognition;
   files?: string[];
+  /**
+   * Rounds each fixpoint or worklist of the analysis may run (default 10,000); past them, what it decides is read as
+   * unknown (fail-safe), never looped on.
+   */
+  iterationLimit?: number;
 }): TestInventory {
   const previous = runner;
   const previousChecker = runnerChecker;
+  const previousLimit = iterationLimit;
   runner = runnerApi(options.recognition);
+  iterationLimit = options.iterationLimit ?? DEFAULT_ITERATION_LIMIT;
 
   try {
     return inventory(options);
   } finally {
     runner = previous;
     runnerChecker = previousChecker;
+    iterationLimit = previousLimit;
   }
 }
 
@@ -1639,6 +1690,23 @@ interface BodyAnalysis {
  * Calls, assertions and result flow in a test body or helper body. Values are followed through local and
  * enclosing (describe-level or module-level) variables of the same file, including `let` set in a hook.
  */
+/**
+ * What a call does without what it asserts: the project calls it runs, and nothing it checks (no helper assertions,
+ * no assertion inside on a call's result, no observation of a mock or the page).
+ */
+function withoutAssertionCredit(info: CallInfo): CallInfo {
+  const { observesDocument: _observes, ...rest } = info;
+
+  return {
+    ...rest,
+    helperAsserts: false,
+    targets: info.targets.map(({ observedBy: _observed, ...target }) => ({
+      ...target,
+      assertedInside: false,
+    })),
+  };
+}
+
 function analyzeBody(
   body: ts.Node,
   ctx: Ctx,
@@ -1649,6 +1717,12 @@ function analyzeBody(
   keepDeferred = true,
 ): BodyAnalysis {
   const { checker } = ctx;
+  // Subtests known not to run, or whose options cannot be read, run nothing that counts, at any depth; a todo subtest
+  // runs (Node reports it `# TODO`), but neither its assertions nor what its calls assert gate anything.
+  const subtests = skippedSubtestBodies(body, checker);
+  const notExecuted = (node: ts.Node) =>
+    subtests.skipped.some((fn) => !subtests.todo.includes(fn) && contains(fn, node));
+  const notGating = (node: ts.Node) => subtests.skipped.some((fn) => contains(fn, node));
   // Components rendered by shared setup that runs before the body (`beforeEach(() => render(<Dialog />))`).
   const setupEntries = new Set<BodyAnalysis['calls'][number]>();
   // Where an element made outside the body is mounted in it (`render(ui)`).
@@ -1669,7 +1743,12 @@ function analyzeBody(
   const record = (node: Invocation): boolean => {
     // Code in an `onClick={() => …}` handler of a DOM or third-party element runs only when an event fires.
     if (contains(body, node) && inUnfiredHandler(node, body, ctx)) return false;
-    const info = callInfo(node, ctx);
+
+    // In a subtest that does not run, however the call is reached (through an awaited value, a binding).
+    if (notExecuted(node)) return false;
+    const called = callInfo(node, ctx);
+    // Called in a todo subtest: it runs, but what it asserts gates nothing.
+    const info = notGating(node) ? withoutAssertionCredit(called) : called;
 
     if (!recorded.has(node)) {
       recorded.add(node);
@@ -1929,12 +2008,8 @@ function analyzeBody(
   // body itself, which is not among its descendants.
   if (ts.isCallExpression(body) && (isExpectCall(body) || isAssertCall(body) || contextAssertion(body)))
     assertions.push(body);
-  // Subtests that are skipped or todo (`t.test('x', { skip: true }, fn)`) never run: nothing in them counts.
-  const subtests = skippedSubtestBodies(body, checker);
-  const notRun = (node: ts.Node) => subtests.skipped.some((fn) => contains(fn, node));
-
   for (const node of descendants(body)) {
-    if (notRun(node)) continue;
+    if (notExecuted(node)) continue;
 
     if (ts.isTryStatement(node) && node.catchClause?.variableDeclaration)
       bind(
@@ -2039,7 +2114,11 @@ function analyzeBody(
       if (specifier !== undefined) unresolvedImports.add(specifier);
     }
 
-    if (ts.isCallExpression(node) && (isExpectCall(node) || isAssertCall(node) || contextAssertion(node)))
+    if (
+      !notGating(node) &&
+      ts.isCallExpression(node) &&
+      (isExpectCall(node) || isAssertCall(node) || contextAssertion(node))
+    )
       assertions.push(node);
   }
   // What a helper returns may come from enclosing variables, e.g. `const of = (n) => candidates.filter(...)`.
@@ -2339,7 +2418,7 @@ function analyzeBody(
   // through the checker, so a shadowing local of the same name is not mistaken for it, and an imported helper
   // (through any re-exports) is looked up in the file that declares it.
   for (const node of descendants(body)) {
-    if (notRun(node) || !ts.isCallExpression(node) || !ts.isIdentifier(node.expression)) continue;
+    if (notGating(node) || !ts.isCallExpression(node) || !ts.isIdentifier(node.expression)) continue;
     let symbol = checker.getSymbolAtLocation(node.expression);
     if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
     const positions = (symbol?.declarations ?? [])
@@ -2653,7 +2732,7 @@ function assertionReach(
     subject &&
     !isFunctionLike(skipParens(subject)) &&
     isExpectCall(assertion) &&
-    matcherNames(assertion).some((name) => MOCK_MATCHER.test(name))
+    matcherNames(assertion, true).some((name) => MOCK_MATCHER.test(name))
   )
     addRoot(subject, [], 0);
 
@@ -2857,6 +2936,51 @@ function runsFunction(fn: ts.Node, assertion: ts.CallExpression, executed: Set<t
   return false;
 }
 
+/**
+ * The argument an assertion that runs a function actually runs, at the position its invocation form gives: the
+ * subject of `expect(fn).toThrow()`, the first argument of `assert.throws(fn, validator)`, the second of
+ * `assert.throws.call(thisArg, fn)`, the first element of `assert.throws.apply(thisArg, [fn])`. A validator or
+ * predicate (run only when the function throws), a `this` argument or anything else is not. Undefined when the
+ * assertion runs nothing or the position cannot be read.
+ */
+function runCallbackArgument(assertion: ts.CallExpression): ts.Expression | undefined {
+  if (!runsCallback(assertion)) return undefined;
+
+  if (isExpectCall(assertion)) return assertion.arguments[0];
+  const resolved = nodeAssertCall(assertion);
+
+  if (resolved === undefined || resolved.via === 'direct') return assertion.arguments[0];
+
+  if (resolved.via === 'call') return assertion.arguments[1];
+  const list = assertion.arguments[1] && constArrayLiteral(assertion.arguments[1]);
+  const first = list && ts.isArrayLiteralExpression(list) ? list.elements[0] : undefined;
+
+  return first && !ts.isSpreadElement(first) && !ts.isOmittedExpression(first) ? first : undefined;
+}
+
+/**
+ * The validator of a node:assert call that runs a function (`assert.throws(fn, validate)`, `assert.rejects(fn,
+ * validate)`), at the position its invocation form gives. node:assert calls a validator function with what was thrown,
+ * and the assertion passes or fails on what it returns. Undefined when there is none or the position cannot be read.
+ */
+function assertValidatorArgument(assertion: ts.CallExpression): ts.Expression | undefined {
+  const resolved = nodeAssertCall(assertion);
+
+  if (resolved === undefined || !RUNNING_ASSERTIONS.has(resolved.name)) return undefined;
+
+  if (resolved.via === 'direct') return assertion.arguments[1];
+
+  if (resolved.via === 'call') return assertion.arguments[2];
+  const list = assertion.arguments[1] && constArrayLiteral(assertion.arguments[1]);
+  const second = list && ts.isArrayLiteralExpression(list) ? list.elements[1] : undefined;
+
+  return second && !ts.isOmittedExpression(second)
+    ? ts.isSpreadElement(second)
+      ? second.expression
+      : second
+    : undefined;
+}
+
 /** Matchers that call the predicate they are given with the value under test. */
 const PREDICATE_MATCHERS = new Set(['satisfy', 'satisfies', 'toSatisfy', 'toSatisfyAll', 'toSatisfyAny']);
 
@@ -2876,8 +3000,10 @@ const RUNNING_ASSERTIONS = new Set([
  * `expect(fn).to.throw()`), or an assert method that calls it (`assert.throws(fn, /bad/)`).
  */
 function runsCallback(assertion: ts.CallExpression): boolean {
+  // Only a matcher that is called runs it (`expect(fn).not.toThrow()`); one only read (`typeof expect(fn).toThrow`)
+  // runs nothing.
   if (
-    matcherNames(assertion).some(
+    matcherNames(assertion, true).some(
       (name) => name.startsWith('toThrow') || name === 'throw' || name === 'throws',
     )
   )
@@ -3669,6 +3795,9 @@ function callInfo(node: Invocation, ctx: Ctx): CallInfo {
       // counted where it is followed from, so whether this call asserts is unknown, never "no assertion".
       if (handsContextToMixedCallback(node, helper, ctx.checker))
         info = { ...info, opaque: true, assertionsUnknown: true };
+      // `checkObj(svc)` with the helper calling `o.price(1)`: calls of project code made through its parameter, which
+      // the helper's own analysis cannot resolve. What they reach is unknown, not absent.
+      else if (projectValueCalledThroughParameter(node, helper, ctx)) info = { ...info, opaque: true };
 
       // What a local component renders is what it returns: calls whose result does not reach that are not shown.
       if (mount)
@@ -3742,6 +3871,60 @@ function callInfo(node: Invocation, ctx: Ctx): CallInfo {
         ...passed.map((symbol) => ({ symbol, ownArgs: false, assertedInside: false, flowsToResult: true })),
       ],
     };
+  // `assert.throws(explode)`, `expect(explode).toThrow()`: an assertion that runs the project function it is given
+  // calls it and checks how it behaves, as `() => explode()` would. Other matchers only compare it as a value.
+  const runArgument =
+    ts.isCallExpression(node) && (isExpectCall(node) || isAssertCall(node))
+      ? runCallbackArgument(node)
+      : undefined;
+  const run =
+    runArgument !== undefined
+      ? [runArgument].flatMap((argument) => {
+          const value = skipValueWrappers(argument);
+          // `api['explode']` with a literal key names the member as `api.explode` does.
+          const key =
+            ts.isElementAccessExpression(value) &&
+            (ts.isStringLiteralLike(value.argumentExpression) ||
+              ts.isNumericLiteral(value.argumentExpression))
+              ? value.argumentExpression
+              : undefined;
+
+          if (!ts.isIdentifier(value) && !ts.isPropertyAccessExpression(value) && key === undefined)
+            return [];
+
+          if (ctx.checker.getTypeAtLocation(value).getCallSignatures().length === 0) return [];
+          const symbol =
+            key !== undefined ? ctx.checker.getSymbolAtLocation(key) : aliasTarget(value, ctx.checker);
+          const id = projectSymbolId(symbol, ctx.checker, ctx.projectSet, ctx.root);
+
+          return id && !known.has(id) ? [id] : [];
+        })
+      : [];
+  // `assert.throws(fn, validate)` with a project validator: node:assert runs it, and the test passes or fails on what it
+  // returns. That call is not resolved here, and what it checks is unknown, not absent.
+  const validator =
+    ts.isCallExpression(node) && isAssertCall(node) ? assertValidatorArgument(node) : undefined;
+
+  if (
+    validator !== undefined &&
+    !builtinValue(validator, ctx.checker) &&
+    mayBeProjectValue(validator, ctx, new Set())
+  )
+    info = { ...info, opaque: true };
+
+  if (run.length > 0)
+    info = {
+      ...info,
+      targets: [
+        ...info.targets,
+        ...run.map((symbol) => ({ symbol, ownArgs: false, assertedInside: true, flowsToResult: true })),
+      ],
+    };
+
+  // `expect(x)` with `expect` imported from a local module not shown to re-export the runner's: it may assert, or not.
+  // Unknown, never "no assertion".
+  if (ts.isCallExpression(node) && unknownAssertionBinding(node))
+    info = { ...info, opaque: true, assertionsUnknown: true };
   ctx.callInfo.set(node, info);
 
   return info;
@@ -5206,6 +5389,7 @@ function mockHolding(
   // depends on that guess, so it is not kept; the variable the cycle started from is decided in full.
   if (deciding.has(declaration)) {
     cycleSeen = true;
+    provisionalAnswers++;
 
     return undefined;
   }
@@ -7386,6 +7570,27 @@ const DEFERRING = new Set([
 
 type Registration = { name?: string; callback?: ts.Expression; modifiers: TestCaseType['modifiers'] };
 
+/**
+ * Whether a test registration surely does not run: it, or a suite registered around it, is `skip` (`it.skip`, `xit`,
+ * `describe.skip`), or `todo` with a runner whose todo runs nothing (`it.todo` in Vitest or Jest; Node runs a todo),
+ * not on a condition (see `conditionalRegistration`).
+ */
+function surelyNotRun(test: ts.CallExpression): boolean {
+  for (let current: ts.Node = test; !ts.isSourceFile(current); current = current.parent) {
+    if (!ts.isCallExpression(current)) continue;
+    const found = current === test ? testRegistration(current) : describeRegistration(current);
+
+    if (
+      found !== undefined &&
+      !conditionalRegistration(current) &&
+      found.modifiers.some((modifier) => modifier === 'skip' || (modifier === 'todo' && !runner.todoRuns))
+    )
+      return true;
+  }
+
+  return false;
+}
+
 /** Whether a registration runs only on a condition the runner checks: `test.skipIf(cond)(...)`, `describe.runIf(cond)(...)`. */
 function conditionalRegistration(node: ts.CallExpression): boolean {
   const factory = registrationFactory(node);
@@ -7646,9 +7851,13 @@ function functionName(value: ts.Expression): string | undefined {
 function skippedSubtestBodies(
   body: ts.Node,
   checker: ts.TypeChecker,
-): { skipped: ts.Node[]; unread: boolean } {
-  if (!runner.testOptions) return { skipped: [], unread: false };
+): { skipped: ts.Node[]; unread: boolean; definite: ts.Node[]; todo: ts.Node[] } {
+  if (!runner.testOptions) return { skipped: [], unread: false, definite: [], todo: [] };
+  // Those that run though they gate nothing: todo, and not skipped.
+  const todo: ts.Node[] = [];
   const skipped: ts.Node[] = [];
+  // Those known not to run: skipped, not todo (which runs) nor those whose options cannot be read.
+  const definite: ts.Node[] = [];
   let unread = false;
 
   for (const node of descendants(body)) {
@@ -7674,9 +7883,57 @@ function skippedSubtestBodies(
     skipped.push(skipParens(fn));
 
     if (state === 'unknown') unread = true;
+
+    // A todo subtest still runs (Node reports it `# TODO`), its side effects included: only a skipped one does not.
+    const skip = chained
+      ? outer.name.text === 'skip'
+        ? 'skipped'
+        : 'runs'
+      : subtestState(node, checker, ['skip']);
+
+    if (skip === 'skipped') definite.push(skipParens(fn));
+    else if (skip === 'runs' && state === 'skipped') todo.push(skipParens(fn));
   }
 
-  return { skipped, unread };
+  return { skipped, unread, definite, todo };
+}
+
+/**
+ * The inline callbacks of the subtests a test body registers through a context (`t.test('x', (s) => …)`, nested
+ * ones too) that may run: all but those known to be skipped (a todo runs, and options that cannot be read may let it).
+ */
+function runningSubtestCallbacks(
+  body: ts.Node | undefined,
+  checker: ts.TypeChecker,
+): (ts.ArrowFunction | ts.FunctionExpression)[] {
+  if (body === undefined) return [];
+  const notRun = skippedSubtestBodies(body, checker).definite;
+  const callbacks: (ts.ArrowFunction | ts.FunctionExpression)[] = [];
+
+  for (const node of descendants(body)) {
+    if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression)) continue;
+    const outer = node.expression;
+    const callee =
+      (outer.name.text === 'skip' || outer.name.text === 'todo') &&
+      ts.isPropertyAccessExpression(outer.expression)
+        ? outer.expression
+        : outer;
+
+    if (
+      !ts.isPropertyAccessExpression(callee) ||
+      callee.name.text !== 'test' ||
+      !ts.isIdentifier(callee.expression) ||
+      !isTestContext(callee.expression, checker)
+    )
+      continue;
+    const fn = node.arguments.findLast((argument) => isFunction(skipParens(argument)));
+    const callback = fn && skipParens(fn);
+
+    if (callback && isFunction(callback) && !notRun.some((skipped) => contains(skipped, callback)))
+      callbacks.push(callback);
+  }
+
+  return callbacks;
 }
 
 /**
@@ -7684,7 +7941,11 @@ function skippedSubtestBodies(
  * to anything but `false` or `undefined`, also through a constant holding the object literal (`const o = { skip:
  * true }`); unknown when an option or the options object cannot be read.
  */
-function subtestState(call: ts.CallExpression, checker: ts.TypeChecker): 'runs' | 'skipped' | 'unknown' {
+function subtestState(
+  call: ts.CallExpression,
+  checker: ts.TypeChecker,
+  options: readonly string[] = ['skip', 'todo'],
+): 'runs' | 'skipped' | 'unknown' {
   const resolve = (expression: ts.Expression): ts.Expression => {
     let value = skipParens(expression);
 
@@ -7731,7 +7992,7 @@ function subtestState(call: ts.CallExpression, checker: ts.TypeChecker): 'runs' 
         continue;
       }
 
-      if (name !== 'skip' && name !== 'todo') continue;
+      if (!options.includes(name)) continue;
       const option = skipParens(property.initializer);
 
       if (
@@ -8136,7 +8397,11 @@ function runnerDeclarationFile(fileName: string): boolean {
  * function, or another name), and a re-export of the runner's module to the export it names.
  */
 function resolveBinding(name: ts.Identifier): string {
-  if (resolvingBindings.has(name)) return NOT_RUNNER;
+  if (resolvingBindings.has(name)) {
+    provisionalAnswers++;
+
+    return NOT_RUNNER;
+  }
   resolvingBindings.add(name);
 
   try {
@@ -8468,15 +8733,23 @@ function registration(node: ts.CallExpression, names: Set<string>): TestCaseType
 /** `readTest`, with a function the test's callback names (`it('x', check)`) read as that callback. */
 function analyzeTest(...args: Parameters<typeof readTest>): TestCaseType {
   const previous = contextCallback;
-  const [, info, , , , ctx] = args;
+  const previousIndex = contextCallbackIndex;
+  const [registrationCall, info, , , , ctx] = args;
   const callback = info.callback && skipParens(info.callback);
-  contextCallback =
+  const fn =
     callback !== undefined && !isFunction(callback) ? testFunction(callback, ctx.checker) : undefined;
+  const index = runner.testContext ? registrationContextIndex(registrationCall) : undefined;
+  // Read as this registration hands it: the context at its position, none for a table row. A function registered
+  // both ways is not read as having a context (`readTest` leaves the registration that hands one inconclusive).
+  contextCallback =
+    fn !== undefined && index !== undefined && !contextIndexConflict(fn, ctx.checker) ? fn : undefined;
+  contextCallbackIndex = index;
 
   try {
     return readTest(...args);
   } finally {
     contextCallback = previous;
+    contextCallbackIndex = previousIndex;
   }
 }
 
@@ -8503,10 +8776,35 @@ function readTest(
   // A callback passed some other way (an imported function, a call's result) cannot be read: the test is not
   // judged empty for it.
   const unreadCallbackArgument = testFn === undefined && opaqueCallback(info.callback);
+  // The test's context, for a runner that hands one (Node's `t`, Vitest's `ctx`; not Jest's `done`), at the position
+  // its callback takes it: a table row comes first with `each`, before the context with Vitest's `test.for`.
+  const contextIndex = runner.testContext ? registrationContextIndex(registrationCall) : undefined;
+  // A function registered elsewhere with a table row (or the context elsewhere) has no known context here.
+  const contextNode =
+    contextIndex !== undefined && !(testFn !== undefined && contextIndexConflict(testFn, checker))
+      ? testFn?.parameters[contextIndex]
+      : undefined;
+  // Safety net: the context (or a member destructured from it, an alias, a cast) used in any way but a direct member
+  // call the inventory reads (`t.assert.equal(…)`, `t.mock.fn()`, `t.test(…)`, `ctx.expect(…)`) may hold assertions
+  // the inventory does not see, whatever is known of where it goes.
+  const escapedContext =
+    testFn !== undefined &&
+    contextIndex !== undefined &&
+    // Registered elsewhere with a table row or the context elsewhere: not known which it gets here.
+    (contextIndexConflict(testFn, checker) ||
+      (contextNode !== undefined
+        ? contextUseUnfollowed(testFn, contextNode, checker)
+        : readsArguments(testFn)) ||
+      // The subtests it runs are part of it: each one's own context counts too (`t.test('x', (s) => fn.call(s))`).
+      runningSubtestCallbacks(body, checker).some((callback) =>
+        callback.parameters[0] !== undefined
+          ? contextUseUnfollowed(callback, callback.parameters[0], checker)
+          : readsArguments(callback),
+      ));
   const nodes = body ? descendants(body) : [];
   const contextParameter =
-    testFn?.parameters[0] && ts.isIdentifier(testFn.parameters[0].name)
-      ? checker.getSymbolAtLocation(testFn.parameters[0].name)
+    contextNode && ts.isIdentifier(contextNode.name)
+      ? checker.getSymbolAtLocation(contextNode.name)
       : undefined;
   const contextParameters = contextParameter
     ? subtestContexts(contextParameter, nodes, checker)
@@ -8622,6 +8920,20 @@ function readTest(
   );
   const nondeterminism = [...new Set(nodes.flatMap((node) => nondeterminismFor(node, fakeTimers)))];
   const suspicions: TestCaseType['suspicions'] = [];
+  // Assertions through the context may be unseen: inconclusive, unless the test is linked to project code anyway.
+  const contextHidesAssertions = escapedContext && !targetCalls.some((call) => call.asserted);
+  // An assertion on what a closure handed to project code writes (`compose([mw])(ctx)` with `mw` setting `called`):
+  // the project call may well decide it, though the link is not shown. Inconclusive, never disconnected.
+  const sideEffectLink =
+    body !== undefined &&
+    !targetCalls.some((call) => call.asserted) &&
+    assertionReadsProjectSideEffect(
+      assertions,
+      (analysis?.calls ?? []).map((entry) => entry.node),
+      body,
+      checker,
+      (call) => resolveProjectCall(call, checker, ctx.projectSet, root) !== undefined,
+    );
 
   if (
     assertions.length === 0 &&
@@ -8629,15 +8941,17 @@ function readTest(
     !unreadCallback &&
     !analysis?.helperAsserts &&
     !analysis?.assertionsUnknown &&
-    !callsHelperWithAssertion(body, source)
+    !escapedContext &&
+    !callsHelperWithAssertion(body, source, checker)
   )
     suspicions.push('no_assertion');
 
-  if (tautological && !unreadCallback) suspicions.push('tautological_assertion');
+  if (tautological && !unreadCallback && !escapedContext) suspicions.push('tautological_assertion');
   // Code that runs when the file loads (outside any function), its own or that of the local modules it imports,
   // runs before every test in it.
   const loading = fileLoadReach(source, ctx);
-  const opaque = analysis?.opaque === true || loading.opaque || unreadCallback;
+  const opaque =
+    analysis?.opaque === true || loading.opaque || unreadCallback || contextHidesAssertions || sideEffectLink;
   const unresolved = unresolvedImports.size > 0 || loading.unresolved;
 
   // An unresolved import, a child process or a dynamic import may well reach project code: absence is not proven.
@@ -10644,7 +10958,7 @@ function importsRunnerModule(
 function isTestContext(identifier: ts.Identifier, checker: ts.TypeChecker, depth = 0): boolean {
   const declaration = checker.getSymbolAtLocation(identifier)?.valueDeclaration;
 
-  if (depth > 20) return false;
+  if (depth > ALIAS_DEPTH) return false;
 
   // `const context = t`: an alias of a context is one.
   if (
@@ -10661,6 +10975,9 @@ function isTestContext(identifier: ts.Identifier, checker: ts.TypeChecker, depth
 
   if (!declaration || !ts.isParameter(declaration)) return false;
 
+  // A context parameter written anywhere (`t = fake`) may hold anything.
+  if (ts.isIdentifier(declaration.name) && !bindingFixed(declaration.name, checker)) return false;
+
   return isContextParameter(declaration, checker, depth);
 }
 
@@ -10669,10 +10986,17 @@ function isTestContext(identifier: ts.Identifier, checker: ts.TypeChecker, depth
  * `t.assert`, `({ assert: { equal } }) => …` binds `equal` to `t.assert.equal`), outermost first; undefined for a
  * name not destructured from a context parameter (a rest element, a computed key, any other pattern).
  */
-function contextMemberPath(identifier: ts.Identifier, checker: ts.TypeChecker): string[] | undefined {
+function contextMemberPath(
+  identifier: ts.Identifier,
+  checker: ts.TypeChecker,
+  depth = 0,
+): string[] | undefined {
   const declaration = checker.getSymbolAtLocation(identifier)?.valueDeclaration;
 
   if (!declaration || !ts.isBindingElement(declaration)) return undefined;
+
+  // A name written anywhere (`({ expect: e }) => { e = fake; … }`) may hold anything.
+  if (ts.isIdentifier(declaration.name) && !bindingFixed(declaration.name, checker)) return undefined;
   const path: string[] = [];
   let node: ts.Node = declaration;
 
@@ -10686,7 +11010,26 @@ function contextMemberPath(identifier: ts.Identifier, checker: ts.TypeChecker): 
     node = node.parent.parent;
   }
 
-  return ts.isParameter(node) && isContextParameter(node, checker, 0) ? path : undefined;
+  if (ts.isParameter(node)) return isContextParameter(node, checker, 0) ? path : undefined;
+
+  // `const { assert } = t` in the body: destructured from the context, or from a member already destructured from it.
+  if (
+    ts.isVariableDeclaration(node) &&
+    node.initializer &&
+    (ts.getCombinedNodeFlags(node) & ts.NodeFlags.Const) !== 0 &&
+    depth < ALIAS_DEPTH
+  ) {
+    const value = skipValueWrappers(node.initializer);
+
+    if (!ts.isIdentifier(value)) return undefined;
+
+    if (isTestContext(value, checker)) return path;
+    const prefix = contextMemberPath(value, checker, depth + 1);
+
+    return prefix ? [...prefix, ...path] : undefined;
+  }
+
+  return undefined;
 }
 
 /** Whether a function's parameter is the context its runner hands it (see `isTestContext`), under any name or pattern. */
@@ -10697,17 +11040,23 @@ function isContextParameter(
 ): boolean {
   const fn = declaration.parent;
 
-  if (!isFunctionLike(fn) || fn.parameters[0] !== declaration) return false;
+  // Only for a runner that hands one (not Jest, whose first argument is `done`), at the position the callback takes
+  // it: a table row comes first with `each`, before the context with `for`.
+  if (!runner.testContext || !isFunctionLike(fn)) return false;
 
-  // A function passed by name as a test, suite or hook callback (`test('x', check)`), read as that callback: its first
-  // parameter is the context the runner hands it.
-  if (contextCallback === fn && referencedCallbacks(fn.getSourceFile(), checker).has(fn)) return true;
+  // A function passed by name as a test, suite or hook callback (`test('x', check)`), read as the callback of the
+  // registration being analysed: the context is the parameter at the position that registration hands it.
+  if (contextCallback === fn)
+    return contextCallbackIndex !== undefined && fn.parameters[contextCallbackIndex] === declaration;
+  const index = contextIndexOf(fn, checker);
+
+  if (index === undefined || fn.parameters[index] !== declaration) return false;
   // A local function followed from its calls: a context only when every path to it hands it one (see `contextReach`);
   // one also reached with a plain object (`check({ assert: { equal() {} } })`) is not, and the calls that may hand it a
   // real context are opaque instead (`handsContextToMixedCallback`).
   const reach = contextReach(fn.getSourceFile(), checker);
 
-  if (reach.real.has(fn) || reach.fake.has(fn) || reach.unknown.has(fn))
+  if (index === 0 && (reach.real.has(fn) || reach.fake.has(fn) || reach.unknown.has(fn)))
     return reach.real.has(fn) && !reach.fake.has(fn) && !reach.unknown.has(fn);
 
   if (!isFunction(fn)) return false;
@@ -10735,12 +11084,3857 @@ function isContextParameter(
 
 /** The function passed by name (`test('x', check)`) that `analyzeTest` is reading as the test's callback, if any. */
 let contextCallback: ts.Node | undefined;
+/** Where the registration `analyzeTest` is reading hands `contextCallback` the context. */
+let contextCallbackIndex: number | undefined;
 
 /**
- * Whether a call may hand a test context first to a local function whose first parameter receives a context on some
- * paths and something else on others (in both sets of `contextReach`): its first argument is a parameter, so the call
- * may come from a test with a real context, where the function's assertions are not counted. Decided from the file's
- * structure alone, never from which test is being read, so it does not depend on the order tests are analysed in.
+ * Whether a variable is never written after its declaration. Every write form counts: `x = …` and compound
+ * assignments, `x++` and `x--`, a target of a destructuring assignment at any depth (`[x] = …`, `({ x } = …)`,
+ * `({ a: x } = …)`, `({ a: [x] } = …)`, with or without defaults), and `for (x of …)` / `for (x in …)`. A name in an
+ * object or array literal that is not such a target (`() => ({ x })`, `f([x])`) is only read.
+ */
+function neverReassigned(declaration: ts.VariableDeclaration, checker: ts.TypeChecker): boolean {
+  const symbol = checker.getSymbolAtLocation(declaration.name);
+
+  return symbol !== undefined && !symbolWritten(symbol, declaration.getSourceFile(), checker);
+}
+
+/** Whether a name always holds what it was bound to: a `const` does; any other only when nothing writes it. */
+function bindingFixed(name: ts.Identifier, checker: ts.TypeChecker): boolean {
+  if (ts.getCombinedNodeFlags(name.parent) & ts.NodeFlags.Const) return true;
+  const symbol = checker.getSymbolAtLocation(name);
+
+  return symbol !== undefined && !symbolWritten(symbol, name.getSourceFile(), checker);
+}
+
+/** Files whose global writes are being read right now (see `globalWrites`). */
+const computingGlobals = new WeakSet<ts.SourceFile>();
+
+/** Per file: a global (`declare global { var expect }`) is written or not in each file on its own. */
+const writtenSymbols = new WeakMap<ts.SourceFile, WeakMap<ts.Symbol, boolean>>();
+
+/** What a file writes of globals: plain names, members of the global object, and whether the global object escapes. */
+function globalWrites(source: ts.SourceFile): { plain: Set<string>; global: Set<string>; escaped: boolean } {
+  let names = writtenGlobals.get(source);
+
+  if (names === undefined) {
+    const found = { plain: new Set<string>(), global: new Set<string>(), escaped: false };
+    computingGlobals.add(source);
+
+    try {
+      // The global object, also through an alias (`const g = globalThis`).
+      const globalObject = (expression: ts.Expression, depth = 0): boolean => {
+        const value = skipValueWrappers(expression);
+
+        if (!ts.isIdentifier(value) || depth > ALIAS_DEPTH) return false;
+
+        const symbol = runnerChecker && valueSymbolAt(value, runnerChecker);
+        const declarations = symbol?.declarations ?? [];
+
+        // The global object itself: not a local of that name (`const globalThis = {}` in some scope).
+        if (GLOBAL_OBJECTS.has(value.text))
+          return declarations.every((declaration) => ambientDeclaration(declaration));
+        const declaration = symbol?.valueDeclaration;
+
+        return (
+          declaration !== undefined &&
+          ts.isVariableDeclaration(declaration) &&
+          declaration.initializer !== undefined &&
+          globalObject(declaration.initializer, depth + 1)
+        );
+      };
+
+      for (const node of descendants(source)) {
+        if (
+          ts.isBinaryExpression(node) &&
+          node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+          node.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+        ) {
+          const target = skipValueWrappers(node.left);
+
+          // `expect = …` of a name nothing declares (a local `let expect` is another variable), and
+          // `globalThis.expect = …`.
+          if (
+            ts.isIdentifier(target) &&
+            !(runnerChecker?.getSymbolAtLocation(target)?.declarations?.length ?? 0)
+          )
+            found.plain.add(target.text);
+          else if (
+            (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) &&
+            globalObject(target.expression)
+          )
+            found.global.add(memberName(target) ?? COMPUTED_MEMBER);
+        }
+
+        // The global object handed on (`set(globalThis)`, `Object.assign(globalThis, …)`, `let g = globalThis`, put in a
+        // literal): what is written through it is not followed. Only a member of it, a `const` alias and `typeof` are.
+        if (ts.isIdentifier(node) && globalObject(node) && !followedGlobalUse(node)) found.escaped = true;
+
+        // Code made from a string (`Function('return this')()`, `(0, eval)('this')`, `eval(…)`) may reach it.
+        if (
+          (ts.isCallExpression(node) || ts.isNewExpression(node)) &&
+          codeFromString(node.expression, globalObject)
+        )
+          found.escaped = true;
+
+        // The global `eval` or `Function` named anywhere else (`const e = eval`, `Reflect.apply(eval, …)`,
+        // `eval.call(…)`, `globalThis.Function` read): it may be called later in a way not followed.
+        if (
+          (ts.isIdentifier(node) ||
+            ts.isPropertyAccessExpression(node) ||
+            ts.isElementAccessExpression(node)) &&
+          globalCodeFromString(node, globalObject)
+        )
+          found.escaped = true;
+
+        // `Object.defineProperty(globalThis, 'expect', …)`, `Reflect.defineProperty(…)`.
+        if (ts.isCallExpression(node)) {
+          const callee = skipParens(node.expression);
+          const [target, key] = node.arguments;
+
+          if (
+            ts.isPropertyAccessExpression(callee) &&
+            DESCRIPTOR_WRITERS.has(callee.name.text) &&
+            target !== undefined &&
+            globalObject(target)
+          )
+            found.global.add(key && ts.isStringLiteralLike(key) ? key.text : COMPUTED_MEMBER);
+
+          // `Object.assign(globalThis, { manifest })`: the names written are those of the literals.
+          const keys = assignedKeys(node);
+
+          if (keys !== undefined && target !== undefined && globalObject(target))
+            for (const each of keys) found.global.add(each);
+        }
+      }
+    } finally {
+      computingGlobals.delete(source);
+    }
+    names = found;
+    writtenGlobals.set(source, names);
+  }
+
+  return names;
+}
+
+/**
+ * Whether the name a global or a binding is read through is written anywhere in its file (`expect = fake`,
+ * `require = fake`): by symbol when the checker knows it, else (a global without types) by any `name = …`.
+ */
+function nameRebound(identifier: ts.Identifier): boolean {
+  const source = identifier.getSourceFile();
+
+  // Asked while this file's writes are being read (an alias followed from inside that scan): not known yet.
+  if (computingGlobals.has(source)) {
+    provisionalAnswers++;
+
+    return true;
+  }
+  const symbol = runnerChecker?.getSymbolAtLocation(identifier);
+  const names = globalWrites(source);
+
+  // Written through the global object (or under a name not read): may be any global. Only a name that is a global
+  // (declared ambiently, or not at all) reads it; an import or a local is its own binding.
+  const global =
+    !symbol || (symbol.declarations ?? []).every((declaration) => ambientDeclaration(declaration));
+
+  if (global && (names.global.has(identifier.text) || names.global.has(COMPUTED_MEMBER))) return true;
+
+  if (symbol && runnerChecker) return symbolWritten(symbol, source, runnerChecker);
+
+  return names.plain.has(identifier.text);
+}
+
+/** The variable a name stands for: in a shorthand property (`{ holder }`), the variable, not the property. */
+function valueSymbolAt(identifier: ts.Identifier, checker: ts.TypeChecker): ts.Symbol | undefined {
+  const parent = identifier.parent;
+
+  return ts.isShorthandPropertyAssignment(parent) && parent.name === identifier
+    ? checker.getShorthandAssignmentValueSymbol(parent)
+    : checker.getSymbolAtLocation(identifier);
+}
+
+/** Whether a name stands for a global (declared ambiently, or not at all), not an import or a local. */
+function globalName(identifier: ts.Identifier): boolean {
+  const symbol = runnerChecker?.getSymbolAtLocation(identifier);
+
+  return !symbol || (symbol.declarations ?? []).every((declaration) => ambientDeclaration(declaration));
+}
+
+/**
+ * Whether a global may have been rebound in a way not followed: the file hands the global object on, or runs code
+ * made from a string (see `globalWrites`). Whether it was is unknown.
+ */
+function globalMaybeRebound(identifier: ts.Identifier): boolean {
+  if (computingGlobals.has(identifier.getSourceFile())) {
+    provisionalAnswers++;
+
+    return true;
+  }
+
+  return globalName(identifier) && globalWrites(identifier.getSourceFile()).escaped;
+}
+
+/**
+ * Whether a use of the global object (or a `const` alias of it) is followed: a member of it read or written, the
+ * initializer of a `const` alias, the operand of `typeof`, or the name an alias declares.
+ */
+function followedGlobalUse(node: ts.Identifier): boolean {
+  const own = node.parent;
+
+  // Not a use of a value: a name a declaration or property gives (`declare global { … }`, `x.global`, `{ window: 1 }`),
+  // or a type.
+  if (
+    inTypePosition(node) ||
+    ((ts.isPropertyAccessExpression(own) ||
+      ts.isPropertyAssignment(own) ||
+      ts.isModuleDeclaration(own) ||
+      ts.isMethodDeclaration(own) ||
+      ts.isPropertyDeclaration(own) ||
+      ts.isPropertySignature(own) ||
+      ts.isParameter(own) ||
+      ts.isBindingElement(own) ||
+      ts.isFunctionDeclaration(own) ||
+      ts.isClassDeclaration(own)) &&
+      (own as ts.NamedDeclaration).name === node)
+  )
+    return true;
+  let use: ts.Node = node;
+
+  while (valueWrapper(use.parent)) use = use.parent;
+  const parent = use.parent;
+
+  if (
+    (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) &&
+    parent.expression === use
+  )
+    return true;
+
+  if (ts.isTypeOfExpression(parent)) return true;
+
+  // Compared (`this !== globalThis`): read, not handed on.
+  if (
+    ts.isBinaryExpression(parent) &&
+    [
+      ts.SyntaxKind.EqualsEqualsEqualsToken,
+      ts.SyntaxKind.ExclamationEqualsEqualsToken,
+      ts.SyntaxKind.EqualsEqualsToken,
+      ts.SyntaxKind.ExclamationEqualsToken,
+    ].includes(parent.operatorToken.kind)
+  )
+    return true;
+
+  // `Object.assign(globalThis, { manifest })` with every source an object literal of named properties: read as writes
+  // of those names (see `assignedKeys`).
+  if (ts.isCallExpression(parent) && parent.arguments[0] === use && assignedKeys(parent) !== undefined)
+    return true;
+
+  // `Object.defineProperty(globalThis, 'expect', …)`: a property named in place, read as a write of it.
+  if (ts.isCallExpression(parent) && parent.arguments[0] === use) {
+    const callee = skipParens(parent.expression);
+    const key = parent.arguments[1];
+
+    if (
+      ts.isPropertyAccessExpression(callee) &&
+      DESCRIPTOR_WRITERS.has(callee.name.text) &&
+      callee.name.text !== 'defineProperties' &&
+      callee.name.text !== 'setPrototypeOf' &&
+      key !== undefined &&
+      ts.isStringLiteralLike(key)
+    )
+      return true;
+  }
+
+  if (ts.isVariableDeclaration(parent))
+    return (
+      parent.name === node ||
+      (parent.initializer === use && (ts.getCombinedNodeFlags(parent) & ts.NodeFlags.Const) !== 0)
+    );
+
+  return false;
+}
+
+/**
+ * The property names an `Object.assign(target, …)` call writes when every source is an object literal of properties
+ * named in place (no spread, no computed key); undefined for any other call.
+ */
+function assignedKeys(call: ts.CallExpression): string[] | undefined {
+  const callee = skipParens(call.expression);
+
+  if (
+    !ts.isPropertyAccessExpression(callee) ||
+    callee.name.text !== 'assign' ||
+    !ts.isIdentifier(callee.expression) ||
+    callee.expression.text !== 'Object'
+  )
+    return undefined;
+  const keys: string[] = [];
+
+  for (const source of call.arguments.slice(1)) {
+    const value = skipValueWrappers(source);
+
+    if (!ts.isObjectLiteralExpression(value)) return undefined;
+
+    for (const property of value.properties) {
+      const name = property.name;
+
+      if (
+        ts.isSpreadAssignment(property) ||
+        name === undefined ||
+        !(ts.isIdentifier(name) || ts.isStringLiteralLike(name) || ts.isNumericLiteral(name))
+      )
+        return undefined;
+      keys.push(name.text);
+    }
+  }
+
+  return keys;
+}
+
+/**
+ * Whether a node names the global `eval` or `Function` as a value: the name itself where nothing local declares it
+ * (not a property name, a declared name or a type), or that member of the global object. Destructured from the global
+ * object (`const { eval: ev } = globalThis`) counts through the key.
+ */
+function globalCodeFromString(
+  node: ts.Identifier | ts.PropertyAccessExpression | ts.ElementAccessExpression,
+  globalObject: (expression: ts.Expression) => boolean,
+): boolean {
+  const dynamic = (name: string | undefined) => name === 'Function' || name === 'eval';
+
+  // `globalThis.Function`, `window['eval']`: the same, also only checked against (`typeof globalThis.Function`).
+  if (!ts.isIdentifier(node))
+    return dynamic(memberName(node)) && globalObject(node.expression) && !comparedOnly(node);
+
+  if (!dynamic(node.text) || inTypePosition(node)) return false;
+  const parent = node.parent;
+
+  // `const { eval: ev } = globalThis`: the key read from the global object.
+  if (ts.isBindingElement(parent) && (parent.propertyName ?? parent.name) === node) {
+    const holder = parent.parent.parent;
+
+    return (
+      ts.isVariableDeclaration(holder) && holder.initializer !== undefined && globalObject(holder.initializer)
+    );
+  }
+
+  if (
+    (ts.isPropertyAccessExpression(parent) && parent.name === node) ||
+    ((ts.isPropertyAssignment(parent) ||
+      ts.isMethodDeclaration(parent) ||
+      ts.isPropertyDeclaration(parent) ||
+      ts.isFunctionDeclaration(parent) ||
+      ts.isVariableDeclaration(parent) ||
+      ts.isParameter(parent)) &&
+      (parent as ts.NamedDeclaration).name === node) ||
+    comparedOnly(node)
+  )
+    return false;
+
+  return globalName(node);
+}
+
+/**
+ * Whether a value is only compared or checked against, never handed on to be called: the operand of `typeof`, of a
+ * comparison or the right of `instanceof`, or an argument of an assertion (`expect.any(Function)`,
+ * `expect(f).toBeInstanceOf(Function)`).
+ */
+function comparedOnly(node: ts.Expression): boolean {
+  let use: ts.Node = node;
+
+  while (valueWrapper(use.parent)) use = use.parent;
+  const parent = use.parent;
+
+  if (ts.isTypeOfExpression(parent)) return true;
+
+  if (ts.isBinaryExpression(parent))
+    return [
+      ts.SyntaxKind.EqualsEqualsEqualsToken,
+      ts.SyntaxKind.ExclamationEqualsEqualsToken,
+      ts.SyntaxKind.EqualsEqualsToken,
+      ts.SyntaxKind.ExclamationEqualsToken,
+      ts.SyntaxKind.InstanceOfKeyword,
+    ].includes(parent.operatorToken.kind);
+
+  if (!ts.isCallExpression(parent) || !parent.arguments.some((argument) => argument === use)) return false;
+  let root: ts.Expression = parent.expression;
+
+  while (
+    ts.isPropertyAccessExpression(root) ||
+    ts.isElementAccessExpression(root) ||
+    ts.isCallExpression(root)
+  )
+    root = skipParens(root.expression);
+
+  // The runner's own assertion only (`function assert(f) { f(code) }` is not): resolved by what the name is bound to,
+  // not by whether it was written again, which this is part of deciding.
+  return (
+    ts.isIdentifier(root) &&
+    (runner.expect.has(root.text) || runner.assertObjects.has(root.text) || root.text === 'assert') &&
+    assertionBinding(root) === 'runner'
+  );
+}
+
+/**
+ * Whether a callee is the global `Function` or `eval`, which run code made from a string: by its own name with nothing
+ * local declaring it, directly or not (`(0, eval)`), or as a member of the global object (`globalThis.eval`,
+ * `window.Function`). A method of that name (`parser.eval(1)`) or a local `Function` is not.
+ */
+function codeFromString(
+  callee: ts.Expression,
+  globalObject: (expression: ts.Expression) => boolean,
+): boolean {
+  let value = skipValueWrappers(callee);
+
+  while (ts.isBinaryExpression(value) && value.operatorToken.kind === ts.SyntaxKind.CommaToken)
+    value = skipValueWrappers(value.right);
+  const dynamic = (name: string | undefined) => name === 'Function' || name === 'eval';
+
+  if (ts.isIdentifier(value)) return dynamic(value.text) && globalName(value);
+
+  return (
+    (ts.isPropertyAccessExpression(value) || ts.isElementAccessExpression(value)) &&
+    dynamic(memberName(value)) &&
+    globalObject(value.expression)
+  );
+}
+
+/** Methods of the standard library that run the callbacks they are given during the call and keep none. */
+const CONSUMING_METHODS = new Set([
+  'map',
+  'forEach',
+  'filter',
+  'reduce',
+  'reduceRight',
+  'some',
+  'every',
+  'find',
+  'findIndex',
+  'findLast',
+  'findLastIndex',
+  'flatMap',
+  'sort',
+  'toSorted',
+  'from',
+]);
+/** Calls that define or redefine a property (`Object.defineProperty(o, 'x', { get })`), or replace a prototype. */
+const DESCRIPTOR_WRITERS = new Set([
+  'defineProperty',
+  'defineProperties',
+  'setPrototypeOf',
+  '__defineGetter__',
+  '__defineSetter__',
+]);
+
+/** The names each file assigns, for globals the checker does not know: plainly, or through the global object. */
+const writtenGlobals = new WeakMap<
+  ts.SourceFile,
+  { plain: Set<string>; global: Set<string>; escaped: boolean }
+>();
+
+/** Whether a file writes a variable anywhere (see `neverReassigned` for the forms). */
+function symbolWritten(symbol: ts.Symbol, source: ts.SourceFile, checker: ts.TypeChecker): boolean {
+  let perFile = writtenSymbols.get(source);
+
+  if (perFile === undefined) {
+    perFile = new WeakMap();
+    writtenSymbols.set(source, perFile);
+  }
+  const cached = perFile.get(symbol);
+
+  if (cached !== undefined) return cached;
+  /** Whether a literal (or a name in one) is the target of a destructuring assignment or a `for…in/of` head. */
+  const writtenPattern = (node: ts.Node): boolean => {
+    let target: ts.Node = node;
+
+    for (;;) {
+      const parent: ts.Node = target.parent;
+
+      if (
+        valueWrapper(parent) ||
+        ts.isArrayLiteralExpression(parent) ||
+        ts.isObjectLiteralExpression(parent) ||
+        ts.isSpreadElement(parent) ||
+        ts.isSpreadAssignment(parent) ||
+        (ts.isShorthandPropertyAssignment(parent) && parent.name === target) ||
+        (ts.isPropertyAssignment(parent) && parent.initializer === target) ||
+        // A default in a pattern (`[x = 1] = …`): `x` is the target.
+        (ts.isBinaryExpression(parent) &&
+          parent.left === target &&
+          parent.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+          (ts.isArrayLiteralExpression(parent.parent) ||
+            ts.isPropertyAssignment(parent.parent) ||
+            ts.isSpreadElement(parent.parent)))
+      ) {
+        target = parent;
+        continue;
+      }
+
+      if (target === node) return false;
+
+      // Anywhere else (`() => ({ expect })`, `return [x]`, `f({ x })`, `{ ...x }`) the literal only reads it.
+      return (
+        (ts.isBinaryExpression(parent) &&
+          parent.left === target &&
+          parent.operatorToken.kind === ts.SyntaxKind.EqualsToken) ||
+        ((ts.isForOfStatement(parent) || ts.isForInStatement(parent)) && parent.initializer === target)
+      );
+    }
+  };
+  const assigned = (node: ts.Identifier): boolean => {
+    let target: ts.Node = node;
+
+    while (valueWrapper(target.parent)) target = target.parent;
+    const parent = target.parent;
+
+    if (
+      ts.isBinaryExpression(parent) &&
+      parent.left === target &&
+      parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+      parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+    )
+      return true;
+
+    if (
+      (ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent)) &&
+      (parent.operator === ts.SyntaxKind.PlusPlusToken || parent.operator === ts.SyntaxKind.MinusMinusToken)
+    )
+      return true;
+
+    if ((ts.isForOfStatement(parent) || ts.isForInStatement(parent)) && parent.initializer === target)
+      return true;
+
+    return writtenPattern(node);
+  };
+
+  const name = symbol.getName();
+  const written = identifiersNamed(source, name).some((node) => {
+    // The name of a shorthand property stands for the variable (`({ x } = …)`, `{ x }`).
+    const resolved =
+      ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
+        ? checker.getShorthandAssignmentValueSymbol(node.parent)
+        : checker.getSymbolAtLocation(node);
+
+    return resolved === symbol && assigned(node);
+  });
+
+  perFile.set(symbol, written);
+
+  return written;
+}
+
+/** Whether a name is written in a type (`typeof t`, an annotation, the type of `satisfies`), which runs nothing. */
+function inTypePosition(node: ts.Node): boolean {
+  for (let current = node.parent; current && !ts.isSourceFile(current); current = current.parent) {
+    if (ts.isTypeNode(current)) return true;
+
+    if (ts.isStatement(current) || ts.isExpressionStatement(current) || isFunctionLike(current)) return false;
+  }
+
+  return false;
+}
+
+/** Whether a declaration is in TypeScript's own default library (`lib.*.d.ts`), not a package's or a project's `.d.ts`. */
+function defaultLibrary(declaration: ts.Node): boolean {
+  const file = declaration.getSourceFile();
+
+  // By where the compiler's own library is, so a file in the project named alike (`typescript/lib/lib.x.d.ts`) is not.
+  return file.isDeclarationFile && path.dirname(path.resolve(file.fileName)) === DEFAULT_LIBRARY_DIRECTORY;
+}
+
+const DEFAULT_LIBRARY_DIRECTORY = path.dirname(path.resolve(ts.getDefaultLibFilePath({})));
+
+/**
+ * Whether a test's callback uses its context in any way but a direct member call the inventory reads: the context
+ * parameter, the members destructured from it, and every `const` alias of them (also through a cast or a
+ * destructuring) may only be the root of a member chain that is called (`t.assert.equal(…)`, `t.mock.fn()`,
+ * `t.test(…)`, `ctx.expect(…)`), be called themselves (`({ expect }) => expect(x)`), or have a member read where it
+ * reads nothing (`t.name` in a template). Anything else (handed to a call, stored, returned, spread, assigned, a rest
+ * element, `arguments`) may lead to assertions the inventory does not see.
+ */
+function contextUseUnfollowed(
+  fn: ts.SignatureDeclaration,
+  parameter: ts.ParameterDeclaration,
+  checker: ts.TypeChecker,
+): boolean {
+  const body = (fn as ts.FunctionLikeDeclaration).body;
+
+  if (!body) return false;
+
+  if (readsArguments(fn) || parameter.dotDotDotToken) return true;
+  const symbols = new Set<ts.Symbol>();
+  // How many aliases away from the parameter each name is: counting assertions follows no more than `ALIAS_DEPTH`.
+  const depths = new Map<ts.Symbol, number>();
+  const declarations = new Set<ts.Node>();
+  const bind = (name: ts.BindingName, depth: number): boolean => {
+    if (ts.isIdentifier(name)) {
+      const symbol = checker.getSymbolAtLocation(name);
+
+      if (symbol) {
+        symbols.add(symbol);
+        depths.set(symbol, depth);
+      }
+      declarations.add(name);
+
+      return true;
+    }
+
+    return name.elements.every(
+      (element) =>
+        ts.isOmittedExpression(element) ||
+        (!element.dotDotDotToken &&
+          (!element.propertyName ||
+            !ts.isComputedPropertyName(element.propertyName) ||
+            ts.isStringLiteralLike(skipParens(element.propertyName.expression))) &&
+          bind(element.name, depth)),
+    );
+  };
+
+  if (!bind(parameter.name, 0)) return true;
+  // Not what subtests known not to run hold (`t.test(name, { skip: true }, fn)`); those whose options cannot be read count.
+  const notRun = skippedSubtestBodies(body, checker).definite;
+  const resolve = (node: ts.Identifier) =>
+    ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
+      ? checker.getShorthandAssignmentValueSymbol(node.parent)
+      : checker.getSymbolAtLocation(node);
+  const all = descendants(body);
+  // Nor what a closure bound to a `const` that is never named again holds (`const unused = () => sink(t)`), or a
+  // function declared and never named (`function unused() { return t; }`): it is never called and goes nowhere. A closure written inline anywhere, or whose name is used in any way, counts.
+  // A direct `eval` or a `with` may name any of them.
+  const dynamicScope = all.some(
+    (node) =>
+      ts.isWithStatement(node) ||
+      (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'eval'),
+  );
+  const unusedClosures = all.flatMap((node) => {
+    if (dynamicScope) return [];
+    let closure: ts.Node;
+    let name: ts.Identifier;
+
+    // A function declared and never named, before or after it (it is hoisted), is never called either.
+    if (ts.isFunctionDeclaration(node) && node.name !== undefined && node.body !== undefined) {
+      closure = node;
+      name = node.name;
+    } else {
+      if (
+        !ts.isVariableDeclaration(node) ||
+        !ts.isIdentifier(node.name) ||
+        !node.initializer ||
+        (ts.getCombinedNodeFlags(node) & ts.NodeFlags.Const) === 0
+      )
+        return [];
+      closure = skipValueWrappers(node.initializer);
+
+      if (!ts.isArrowFunction(closure) && !ts.isFunctionExpression(closure)) return [];
+      name = node.name;
+    }
+    const symbol = checker.getSymbolAtLocation(name);
+    const named =
+      symbol === undefined ||
+      all.some(
+        (each) =>
+          ts.isIdentifier(each) &&
+          each !== name &&
+          each.text === name.text &&
+          !contains(closure, each) &&
+          resolve(each) === symbol,
+      );
+
+    return named ? [] : [closure];
+  });
+  const nodes = [body, ...all].filter(
+    (node) => !notRun.some((fn) => contains(fn, node)) && !unusedClosures.some((fn) => contains(fn, node)),
+  );
+
+  // `const c = t`, `const c = t as Ctx`, `const { assert } = t`: aliases, followed in turn.
+  // Each declaration is taken once (a destructuring pattern too), so the loop ends when no new alias is found.
+  const aliases = new Set<ts.Node>();
+
+  for (let added = true, rounds = 0; added; rounds++) {
+    if (rounds > iterationLimit) {
+      iterationCapHit('context aliases');
+
+      return true;
+    }
+    added = false;
+
+    for (const node of nodes)
+      if (
+        ts.isVariableDeclaration(node) &&
+        node.initializer &&
+        !aliases.has(node) &&
+        (ts.getCombinedNodeFlags(node) & ts.NodeFlags.Const) !== 0
+      ) {
+        const value = skipValueWrappers(node.initializer);
+        const symbol = ts.isIdentifier(value) ? checker.getSymbolAtLocation(value) : undefined;
+
+        if (symbol && symbols.has(symbol)) {
+          aliases.add(node);
+          const depth = (depths.get(symbol) ?? 0) + 1;
+
+          // Past the depth assertion counting follows, a use through it would not be credited: unfollowed.
+          if (depth >= ALIAS_DEPTH || !bind(node.name, depth)) return true;
+          added = true;
+        }
+      }
+  }
+
+  return nodes.some((node) => {
+    if (!ts.isIdentifier(node) || declarations.has(node) || inTypePosition(node)) return false;
+    const symbol = resolve(node);
+
+    if (!symbol || !symbols.has(symbol)) return false;
+
+    if (ts.isShorthandPropertyAssignment(node.parent)) return true;
+    let use: ts.Node = node;
+
+    while (valueWrapper(use.parent)) use = use.parent;
+
+    // The initializer of an alias, followed above (a `const`, also destructuring it); any other declaration is not.
+    if (aliases.has(use.parent)) return false;
+    let chain: ts.Node = use;
+
+    while (ts.isPropertyAccessExpression(chain.parent) && chain.parent.expression === chain)
+      chain = chain.parent;
+
+    if (ts.isCallExpression(chain.parent) && chain.parent.expression === chain) return false;
+
+    // `ctx instanceof Foo` hands the context to `Foo[Symbol.hasInstance]` (see `handedToHasInstance`).
+    if (handedToHasInstance(chain, checker)) return true;
+
+    // The context itself or a member read only as a value (`void ctx`, `typeof ctx`, `if (ctx)`, `t.name` in a
+    // template): nothing goes anywhere.
+    return !primitiveUse(chain);
+  });
+}
+
+/**
+ * Whether a value is the left of an `instanceof` whose right may be anything but a class of TypeScript's own default
+ * library (`lib.*.d.ts`), so that the value is handed to its `Symbol.hasInstance`: a package's or a hand-written
+ * `.d.ts`, or a class of the project or the test files, may declare one that does anything with it.
+ */
+function handedToHasInstance(node: ts.Node, checker: ts.TypeChecker): boolean {
+  let operand: ts.Node = node;
+
+  while (ts.isParenthesizedExpression(operand.parent)) operand = operand.parent;
+  const check = operand.parent;
+
+  if (
+    !ts.isBinaryExpression(check) ||
+    check.operatorToken.kind !== ts.SyntaxKind.InstanceOfKeyword ||
+    check.left !== operand
+  )
+    return false;
+  return !defaultLibraryClass(check.right, checker);
+}
+
+/**
+ * Whether a function uses its context parameter in a way no context is traced through: a rest parameter or a rest
+ * element, `arguments`, a computed member read, or the parameter (or a destructured member of it) handed to anything
+ * but a local function's first argument, stored, returned, spread or assigned. Member reads (`t.assert.equal`), uses
+ * that read nothing (`primitiveUse`) and forwarding to a local function (followed by `contextReach`) are followed.
+ */
+function contextEscapes(fn: ts.SignatureDeclaration, checker: ts.TypeChecker, index = 0): boolean {
+  const parameter = fn.parameters[index];
+  const body = (fn as ts.FunctionLikeDeclaration).body;
+
+  if (readsArguments(fn)) return true;
+
+  // A rest parameter at or before it takes the context with whatever else is handed.
+  if (fn.parameters.slice(0, index + 1).some((each) => each.dotDotDotToken)) return true;
+
+  if (!parameter || !body) return false;
+  const names: ts.Identifier[] = [];
+  const collect = (name: ts.BindingName): boolean => {
+    if (ts.isIdentifier(name)) {
+      names.push(name);
+
+      return true;
+    }
+
+    return name.elements.every(
+      (element) => ts.isOmittedExpression(element) || (!element.dotDotDotToken && collect(element.name)),
+    );
+  };
+
+  if (!collect(parameter.name)) return true;
+  const symbols = new Set(names.map((name) => checker.getSymbolAtLocation(name)));
+  const reach = contextReach(fn.getSourceFile(), checker);
+
+  return descendants(body).some((node) => {
+    if (!ts.isIdentifier(node)) return false;
+
+    if (ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node)
+      return symbols.has(checker.getShorthandAssignmentValueSymbol(node.parent));
+
+    if (!symbols.has(checker.getSymbolAtLocation(node))) return false;
+    const parent = node.parent;
+
+    if (ts.isPropertyAccessExpression(parent) && parent.expression === node) return false;
+
+    // A member destructured from the context, called (`({ expect }) => expect(x)`).
+    if (ts.isCallExpression(parent) && parent.expression === node) return false;
+
+    if (primitiveUse(node)) return false;
+
+    // `helper(t)`: followed when the helper is a local function `contextReach` tracks.
+    if (ts.isCallExpression(parent) && parent.arguments[0] === node) {
+      const callee = skipParens(parent.expression);
+      const declaration = ts.isIdentifier(callee)
+        ? checker.getSymbolAtLocation(callee)?.valueDeclaration
+        : undefined;
+      const target =
+        declaration && ts.isFunctionDeclaration(declaration)
+          ? declaration
+          : declaration && ts.isVariableDeclaration(declaration) && declaration.initializer
+            ? skipParens(declaration.initializer)
+            : undefined;
+
+      return !(target && (reach.real.has(target) || reach.fake.has(target) || reach.unknown.has(target)));
+    }
+
+    return true;
+  });
+}
+
+/**
+ * Whether the test itself sets a variable to a primitive right before an assertion reads it, so that nothing else can
+ * have written it in between: the variable is a plain local of the file (see `plainLocalVariable`), the assertion is a
+ * statement of the test's own block, and every statement before it, back to the one setting the variable, is a plain
+ * assignment of a primitive literal to such a local (`hit = false;`), which runs no code. Any other statement may run
+ * code (a call, a coercion, a getter of a global) or skip some, so the variable may have been written there.
+ */
+function overwrittenBefore(
+  assertion: ts.CallExpression,
+  read: ts.Identifier,
+  symbol: ts.Symbol,
+  body: ts.Node,
+  checker: ts.TypeChecker,
+): boolean {
+  // Read first, as the subject (`expect(hit)`, `assert.equal(hit, …)`), by an assertion the statement starts with.
+  const subject = assertion.arguments[0];
+
+  if (
+    !ts.isBlock(body) ||
+    subject === undefined ||
+    skipValueWrappers(subject) !== read ||
+    !plainLocalVariable(read, checker)
+  )
+    return false;
+  let chain: ts.Node = assertion;
+
+  while (
+    (ts.isPropertyAccessExpression(chain.parent) || ts.isCallExpression(chain.parent)) &&
+    chain.parent.expression === chain
+  )
+    chain = chain.parent;
+  const statement = chain.parent;
+
+  if (!ts.isExpressionStatement(statement) || statement.parent !== body) return false;
+  const index = body.statements.indexOf(statement);
+
+  for (let at = index - 1; at >= 0; at--) {
+    const earlier = body.statements[at] as ts.Statement;
+
+    if (!ts.isExpressionStatement(earlier)) return false;
+    const expression = skipParens(earlier.expression);
+
+    if (
+      !ts.isBinaryExpression(expression) ||
+      expression.operatorToken.kind !== ts.SyntaxKind.EqualsToken ||
+      !ts.isIdentifier(expression.left) ||
+      !plainLocalVariable(expression.left, checker) ||
+      !primitiveLiteral(expression.right)
+    )
+      return false;
+
+    if (checker.getSymbolAtLocation(expression.left) === symbol) return true;
+  }
+
+  return false;
+}
+
+/**
+ * Whether a name is a plain local of its file: declared there only, by `let`, `var` or a parameter, not ambiently (a
+ * global such as `declare global { var hit }` or the DOM's `name` may be an accessor of the global object), in a file
+ * without a `with` (which may make it a member of anything).
+ */
+function plainLocalVariable(name: ts.Identifier, checker: ts.TypeChecker): boolean {
+  const source = name.getSourceFile();
+  const declarations = checker.getSymbolAtLocation(name)?.declarations ?? [];
+
+  return (
+    declarations.length > 0 &&
+    declarations.every(
+      (declaration) =>
+        declaration.getSourceFile() === source &&
+        !ambientDeclaration(declaration) &&
+        (ts.isVariableDeclaration(declaration) || ts.isParameter(declaration)) &&
+        ts.isIdentifier(declaration.name),
+    ) &&
+    !descendants(source).some(ts.isWithStatement)
+  );
+}
+
+/** Whether an expression is a literal of a primitive: a number, a string, `true`, `false` or `null`. */
+function primitiveLiteral(expression: ts.Expression): boolean {
+  const value = skipParens(expression);
+
+  return (
+    ts.isNumericLiteral(value) ||
+    ts.isStringLiteral(value) ||
+    ts.isNoSubstitutionTemplateLiteral(value) ||
+    value.kind === ts.SyntaxKind.TrueKeyword ||
+    value.kind === ts.SyntaxKind.FalseKeyword ||
+    value.kind === ts.SyntaxKind.NullKeyword ||
+    (ts.isPrefixUnaryExpression(value) &&
+      value.operator === ts.SyntaxKind.MinusToken &&
+      ts.isNumericLiteral(value.operand))
+  );
+}
+
+/**
+ * Whether an assertion reads a variable that a closure handed to project code writes: the closure (or a local
+ * function, constant or array/object holding it, up to two names away) appears in the arguments of a project call
+ * of the test, and assigns the variable, updates it (`n++`), writes a member of it (`state.called = true`) or calls a
+ * method of it (`calls.push(x)`). The project call may run the closure (`compose([mw])(ctx)`), which links the
+ * assertion to it in a way not shown.
+ */
+function assertionReadsProjectSideEffect(
+  assertions: readonly ts.CallExpression[],
+  projectCalls: readonly Invocation[],
+  body: ts.Node,
+  checker: ts.TypeChecker,
+  isProjectCall: (call: ts.CallExpression) => boolean,
+): boolean {
+  if (assertions.length === 0) return false;
+  const read = new Set<ts.Symbol>();
+  /** Where the assertions that read each variable start. */
+  const readAt = new Map<ts.Symbol, number[]>();
+
+  // Only what an assertion evaluates: `expect(() => hit)` never reads `hit`. Nor what the test itself has just set to
+  // a primitive (`hit = false; expect(hit).toBe(false)`; see `overwrittenBefore`).
+  for (const assertion of assertions)
+    for (const value of comparedValues(assertion))
+      for (const node of [value, ...descendants(value)])
+        if (ts.isIdentifier(node) && runsWithin(node, value, assertion)) {
+          const symbol = checker.getSymbolAtLocation(node);
+
+          if (symbol && !overwrittenBefore(assertion, node, symbol, body, checker)) {
+            read.add(symbol);
+            readAt.set(symbol, [...(readAt.get(symbol) ?? []), assertion.getStart()]);
+          }
+        }
+
+  if (read.size === 0) return false;
+  const calls = new Set<ts.Node>(projectCalls);
+  /**
+   * The project call whose arguments hold a node: a call of the test, or one anywhere in the file
+   * (`app.get('/stream', (c) => streamSSE(c, …))` in a `describe`, `stream.onAbort(() => …)`).
+   */
+  const handingCall = (node: ts.Node): ts.CallExpression | undefined => {
+    for (
+      let current: ts.Node = node;
+      current.parent && !ts.isSourceFile(current.parent);
+      current = current.parent
+    ) {
+      const parent = current.parent;
+
+      if (
+        ts.isCallExpression(parent) &&
+        parent.arguments.includes(current as ts.Expression) &&
+        (calls.has(parent) || isProjectCall(parent))
+      )
+        return parent;
+
+      // Run and let go by a call of the standard library before the project gets anything (`[1].map(() => …)`): what
+      // it is handed is that call's result, not the closure. Any other call may hand it on.
+      if (
+        ts.isCallExpression(parent) &&
+        parent.arguments.includes(current as ts.Expression) &&
+        consumes(parent)
+      )
+        return undefined;
+    }
+
+    return undefined;
+  };
+  /** A standard library call that runs the callbacks it is given and keeps none (`map`, `forEach`, `Array.from`). */
+  const consumes = (call: ts.CallExpression): boolean => {
+    const callee = skipParens(call.expression);
+
+    if (!ts.isPropertyAccessExpression(callee) || !CONSUMING_METHODS.has(callee.name.text)) return false;
+    const declarations = checker.getSymbolAtLocation(callee.name)?.declarations ?? [];
+
+    return declarations.length > 0 && declarations.every((declaration) => defaultLibrary(declaration));
+  };
+  /**
+   * Whether a closure the test itself hands on at `call` may write before an assertion reads it: the call comes before
+   * one of them, or sits in a loop of the test, which may run it again before any of them.
+   */
+  const handedBeforeRead = (call: ts.CallExpression, symbol: ts.Symbol): boolean => {
+    for (let current: ts.Node = call; current !== body && current.parent; current = current.parent)
+      if (ts.isIterationStatement(current, false)) return true;
+    const start = call.getStart();
+
+    return (readAt.get(symbol) ?? []).some((at) => at > start);
+  };
+  const source = body.getSourceFile();
+  const nameOf = (fn: ts.Node): ts.Identifier | undefined =>
+    ts.isFunctionDeclaration(fn) && fn.name
+      ? fn.name
+      : ts.isVariableDeclaration(fn.parent) && ts.isIdentifier(fn.parent.name)
+        ? fn.parent.name
+        : undefined;
+  /** Whether a name is used in what project calls are handed, directly or through a constant that holds it. */
+  const handedByName = (
+    name: ts.Identifier,
+    depth: number,
+    accept: (call: ts.CallExpression) => boolean = () => true,
+  ): boolean => {
+    const symbol = checker.getSymbolAtLocation(name);
+
+    if (!symbol) return false;
+
+    for (const node of descendants(source)) {
+      // A name in a type (`ReturnType<typeof write>`) holds nothing at run time.
+      if (
+        !ts.isIdentifier(node) ||
+        node === name ||
+        inTypePosition(node) ||
+        checker.getSymbolAtLocation(node) !== symbol
+      )
+        continue;
+
+      const handing = handingCall(node);
+
+      if (handing !== undefined && accept(handing)) return true;
+
+      // `const middleware = [first, second]`, `const app = { onAbort: handler }`.
+      if (depth < 2)
+        for (
+          let current: ts.Node = node.parent;
+          current && !ts.isSourceFile(current);
+          current = current.parent
+        )
+          if (ts.isVariableDeclaration(current)) {
+            if (ts.isIdentifier(current.name) && handedByName(current.name, depth + 1, accept)) return true;
+            break;
+          }
+    }
+
+    return false;
+  };
+  /** The variable a node writes: an assignment's or update's target, a member written, or a method called on it (not on a primitive). */
+  const written = (node: ts.Node): ts.Identifier | undefined => {
+    let target: ts.Expression | undefined;
+
+    if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+      node.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+    )
+      target = node.left;
+    else if (
+      (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
+      (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken)
+    )
+      target = node.operand;
+    else if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(skipParens(node.expression))) {
+      target = (skipParens(node.expression) as ts.PropertyAccessExpression).expression;
+
+      // A method of a primitive (`hit.toUpperCase()`): a primitive cannot change, so nothing is written.
+      if (primitiveType(checker.getTypeAtLocation(target))) return undefined;
+
+      // Nor does a method of the standard library's collections that only reads (`values.includes(1)`), unless a
+      // callback it is handed may be given the collection itself (`values.forEach((v, i, all) => all.push(x))`).
+      if (
+        readOnlyCollectionMethod(skipParens(node.expression) as ts.PropertyAccessExpression, checker) &&
+        node.arguments.every(
+          (argument) =>
+            !callbackMayGetReceiver(
+              argument,
+              checker,
+              CALLBACK_METHODS.has((skipParens(node.expression) as ts.PropertyAccessExpression).name.text),
+            ),
+        )
+      )
+        return undefined;
+    }
+
+    if (target === undefined) return undefined;
+    let root = skipValueWrappers(target);
+
+    // `(state as Ctx).called = true`: through casts at any step of the member chain, and what a method gives back
+    // (`values.get('a').push(x)`), which may be part of it.
+    while (
+      ts.isPropertyAccessExpression(root) ||
+      ts.isElementAccessExpression(root) ||
+      ts.isCallExpression(root)
+    )
+      root = skipValueWrappers(root.expression);
+
+    return ts.isIdentifier(root) ? root : undefined;
+  };
+
+  // Subtests of the test known not to run (`t.test(name, { skip: true }, fn)`) write nothing for it.
+  const notRun = skippedSubtestBodies(body, checker).definite;
+  /**
+   * The uses of a function declared by name (a function declaration, or a variable holding a function) in the file,
+   * each through any parentheses around it; undefined when it is not such a function, is exported, or the file has a
+   * direct `eval` or a `with` (which may name it), so that it may run from anywhere.
+   */
+  const dynamicScope = descendants(source).some(
+    (node) =>
+      ts.isWithStatement(node) ||
+      (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'eval'),
+  );
+  const namedFunctionUses = (fn: ts.Node): ts.Node[] | undefined => {
+    const name = nameOf(fn);
+    const declaration = ts.isFunctionDeclaration(fn) ? fn : fn.parent;
+
+    if (dynamicScope || !name || !ts.isIdentifier(name)) return undefined;
+    const holder = ts.isVariableDeclaration(declaration) ? declaration.parent.parent : declaration;
+
+    if (
+      ts.canHaveModifiers(holder) &&
+      (ts.getModifiers(holder) ?? []).some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword)
+    )
+      return undefined;
+    const symbol = checker.getSymbolAtLocation(name);
+
+    if (symbol === undefined) return undefined;
+
+    return descendants(source)
+      .filter(
+        (node) =>
+          ts.isIdentifier(node) &&
+          node !== name &&
+          !inTypePosition(node) &&
+          (ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
+            ? checker.getShorthandAssignmentValueSymbol(node.parent)
+            : checker.getSymbolAtLocation(node)) === symbol,
+      )
+      .map((reference) => {
+        let use: ts.Node = reference;
+
+        while (ts.isParenthesizedExpression(use.parent)) use = use.parent;
+
+        return use;
+      });
+  };
+  /** The hook a call registers (`beforeEach(fn)`), by the runner's name for it; undefined for any other call. */
+  const hookOf = (call: ts.CallExpression): string | undefined => {
+    const hook = runnerExport(skipParens(call.expression))?.name;
+
+    return hook !== undefined && runner.hooks.has(hook) ? hook : undefined;
+  };
+  /**
+   * Whether a hook registered by `call` runs for the analysed test before it: a setup hook of a suite that encloses
+   * it; a teardown hook (`afterEach`) of an enclosing suite once an earlier test of it may have run, or one of a suite
+   * that ended before the test (an earlier sibling suite's `afterAll`).
+   */
+  const hookRunsForTest = (call: ts.CallExpression, hook: string): boolean => {
+    // The suite it is registered in: the callback of a `describe` written in place, or a function declared by name
+    // that is used only as the callback of `describe` registrations (`describe('nested', suite)`), registered where
+    // those are; anywhere else, the file.
+    let suite: ts.Node | undefined = call.parent;
+    let registrations: ts.CallExpression[] | undefined;
+
+    for (; suite && !ts.isSourceFile(suite); suite = suite.parent) {
+      if (isFunction(suite) && ts.isCallExpression(suite.parent) && describeRegistration(suite.parent)) {
+        registrations = [suite.parent];
+        break;
+      }
+      const uses = isFunctionLike(suite) ? namedFunctionUses(suite) : undefined;
+
+      if (
+        uses !== undefined &&
+        uses.length > 0 &&
+        uses.every(
+          (use) => ts.isCallExpression(use.parent) && describeRegistration(use.parent)?.callback === use,
+        )
+      ) {
+        registrations = uses.map((use) => use.parent as ts.CallExpression);
+        break;
+      }
+    }
+    const scope = registrations === undefined ? source : (suite as ts.Node);
+    const encloses = ts.isSourceFile(scope) || contains(scope, body);
+
+    if (runner.setup.has(hook)) return encloses;
+    const start = body.parent.getStart();
+    // A test registered in the scope before the analysed one. One known not to run (`it.skip`, `xit`, `it.todo`, in a
+    // `describe.skip`) is no evidence; one skipped only on a condition (`skipIf(cond)`, `runIf(cond)`) may have run.
+    const earlierTest = descendants(scope).some(
+      (each) =>
+        ts.isCallExpression(each) &&
+        each.getEnd() < start &&
+        testRegistration(each) !== undefined &&
+        !surelyNotRun(each),
+    );
+
+    if (runner.afterEach.has(hook)) return encloses && earlierTest;
+
+    // An `afterAll` of a suite registered, and so run to its end, before the test, once a test of it may have run.
+    return (
+      !encloses &&
+      registrations !== undefined &&
+      registrations.some((registration) => registration.getEnd() < start) &&
+      descendants(scope).some(
+        (each) => ts.isCallExpression(each) && testRegistration(each) !== undefined && !surelyNotRun(each),
+      )
+    );
+  };
+  /**
+   * Whether a function declared by name runs for the analysed test, when every use of it is known: never used, it never
+   * runs; named only as the callback of registrations (`test('writes', writer)`, `beforeEach(setup)`), it runs as those
+   * tests, not the analysed one (whose own callback is its body), and as those hooks where they run for it (see
+   * `hookRunsForTest`). Undefined when it is exported or used any other way (a call, a value handed on), so that it may
+   * run anywhere.
+   */
+  const namedFunctionRuns = (fn: ts.Node): boolean | undefined => {
+    const uses = namedFunctionUses(fn);
+
+    if (uses === undefined) return undefined;
+    let runs = false;
+
+    for (const use of uses) {
+      const call = use.parent;
+
+      if (!ts.isCallExpression(call)) return undefined;
+
+      if (testRegistration(call)?.callback === use) continue;
+      const hook = hookOf(call);
+
+      if (hook === undefined || !call.arguments.includes(use as ts.Expression)) return undefined;
+      runs ||= hookRunsForTest(call, hook);
+    }
+
+    return runs;
+  };
+  /**
+   * Whether code at a node can run for the analysed test: not inside another test's callback, nor inside a hook of a
+   * suite that does not enclose the test, nor in a function declared by name that only those run; in the test itself,
+   * its suites' hooks, or at module or suite level.
+   */
+  const runsForTest = (node: ts.Node): boolean => {
+    if (notRun.some((fn) => contains(fn, node))) return false;
+
+    for (let current: ts.Node = node.parent; current && !ts.isSourceFile(current); current = current.parent) {
+      if (current === body.parent) return true;
+
+      // A function declared by name whose every use is known runs where those uses run it (see `namedFunctionRuns`).
+      const named = isFunctionLike(current) ? namedFunctionRuns(current) : undefined;
+
+      if (named !== undefined) return named;
+
+      if (!isFunction(current) || !ts.isCallExpression(current.parent)) continue;
+      const call = current.parent;
+
+      if (testRegistration(call) !== undefined) return false;
+      const hook = hookOf(call);
+
+      if (hook !== undefined) return hookRunsForTest(call, hook);
+    }
+
+    return true;
+  };
+
+  /**
+   * Whether a closure handed on at `call` may write for the analysed test: the call can run for it (not in another
+   * test, a skipped one, or a hook that does not run before it; see `runsForTest`), and, when the test itself makes it,
+   * before an assertion reads what it writes.
+   */
+  const handedForTest = (call: ts.CallExpression, symbol: ts.Symbol): boolean =>
+    runsForTest(call) && (!contains(body, call) || handedBeforeRead(call, symbol));
+
+  for (const node of descendants(source)) {
+    const target = written(node);
+    const symbol = target && checker.getSymbolAtLocation(target);
+
+    if (!symbol || !read.has(symbol) || !runsForTest(node)) continue;
+
+    for (let current: ts.Node = node.parent; current && !ts.isSourceFile(current); current = current.parent) {
+      if (!isFunctionLike(current)) continue;
+
+      // Written by the test itself, not by a closure it hands on.
+      if (current === body.parent) break;
+
+      const handing = handingCall(current);
+
+      // Handed on by the test itself: only when that can happen before an assertion reads what it writes.
+      if (handing !== undefined) {
+        if (handedForTest(handing, symbol)) return true;
+        continue;
+      }
+      const name = nameOf(current);
+
+      // Handed by name (`svc.run(writer)`): by the test itself, only when that can happen before a read.
+      if (name && handedByName(name, 0, (call) => handedForTest(call, symbol))) return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Whether a value handed to a helper is a primitive (number, string, boolean, bigint, symbol or a literal of one),
+ * whose methods are the standard library's: no class extends it, and no property of it can be replaced. An object,
+ * builtin or not, may have its methods replaced or be an instance of a project subclass; `any` and `unknown` may be
+ * anything.
+ */
+function builtinValue(argument: ts.Expression, checker: ts.TypeChecker): boolean {
+  const primitive =
+    ts.TypeFlags.NumberLike |
+    ts.TypeFlags.StringLike |
+    ts.TypeFlags.BooleanLike |
+    ts.TypeFlags.BigIntLike |
+    ts.TypeFlags.ESSymbolLike;
+  const type = checker.getTypeAtLocation(argument);
+  const primitiveType = (each: ts.Type): boolean =>
+    each.isUnion() ? each.types.every(primitiveType) : (each.flags & primitive) !== 0;
+
+  return !(type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) && primitiveType(type);
+}
+
+/** Operators that only read their operands as primitives: comparisons, arithmetic and bitwise operators. */
+const PLAIN_OPERATORS = new Set<ts.SyntaxKind>([
+  ts.SyntaxKind.LessThanToken,
+  ts.SyntaxKind.GreaterThanToken,
+  ts.SyntaxKind.LessThanEqualsToken,
+  ts.SyntaxKind.GreaterThanEqualsToken,
+  ts.SyntaxKind.EqualsEqualsToken,
+  ts.SyntaxKind.ExclamationEqualsToken,
+  ts.SyntaxKind.EqualsEqualsEqualsToken,
+  ts.SyntaxKind.ExclamationEqualsEqualsToken,
+  ts.SyntaxKind.PlusToken,
+  ts.SyntaxKind.MinusToken,
+  ts.SyntaxKind.AsteriskToken,
+  ts.SyntaxKind.SlashToken,
+  ts.SyntaxKind.PercentToken,
+  ts.SyntaxKind.AsteriskAsteriskToken,
+  ts.SyntaxKind.AmpersandToken,
+  ts.SyntaxKind.BarToken,
+  ts.SyntaxKind.CaretToken,
+  ts.SyntaxKind.LessThanLessThanToken,
+  ts.SyntaxKind.GreaterThanGreaterThanToken,
+  ts.SyntaxKind.GreaterThanGreaterThanGreaterThanToken,
+  ts.SyntaxKind.InstanceOfKeyword,
+  ts.SyntaxKind.InKeyword,
+]);
+
+/** Operators a value flows on through: `a || b`, `a ?? b`, the right of `a && b`. */
+const FLOWING_OPERATORS = new Set<ts.SyntaxKind>([
+  ts.SyntaxKind.AmpersandAmpersandToken,
+  ts.SyntaxKind.BarBarToken,
+  ts.SyntaxKind.QuestionQuestionToken,
+  ts.SyntaxKind.CommaToken,
+]);
+
+/** A matcher call of an `expect(...)` chain (`expect(x).toBe(y)`, `expect(x).not.toEqual(y)`, `expect(x).to.equal(y)`). */
+function matcherCall(call: ts.CallExpression): boolean {
+  let current: ts.Expression = skipParens(call.expression);
+
+  if (!ts.isPropertyAccessExpression(current) && !ts.isElementAccessExpression(current)) return false;
+
+  while (ts.isPropertyAccessExpression(current) || ts.isElementAccessExpression(current))
+    current = skipParens(current.expression);
+
+  return ts.isCallExpression(current) && (isExpectCall(current) || matcherCall(current));
+}
+
+/** Matchers and assertions that compare by identity or test a value without reading its members. */
+const IDENTITY_ASSERTIONS = new Set([
+  'toBe',
+  'toBeDefined',
+  'toBeUndefined',
+  'toBeNull',
+  'toBeTruthy',
+  'toBeFalsy',
+  'toBeInstanceOf',
+  'toBeTypeOf',
+  'ok',
+  'strictEqual',
+  'notStrictEqual',
+  'isOk',
+  'isNotOk',
+  'exist',
+  'instanceOf',
+  'instanceof',
+  'true',
+  'false',
+  'null',
+  'undefined',
+]);
+/** Assertions whose constructor argument is checked with `instanceof`, which runs its `Symbol.hasInstance`. */
+const INSTANCE_ASSERTIONS = new Set(['toBeInstanceOf', 'instanceOf', 'instanceof', 'notInstanceOf']);
+/** Chain words of `expect(...)` that change no comparison (`not`, chai's `to.be`); `deep`, `resolves` and the like do. */
+const NEUTRAL_CHAIN_WORDS = new Set([
+  'not',
+  'to',
+  'be',
+  'is',
+  'been',
+  'that',
+  'which',
+  'and',
+  'have',
+  'has',
+  'does',
+]);
+
+/**
+ * Whether an assertion only compares what it is given by identity or tests it (`expect(o).toBe(x)`,
+ * `expect(x).not.toBe(o)`, `assert.strictEqual(o, x)`, `assert.ok(o)`), never walking its members as a deep or
+ * structural comparison does (`toEqual`, `toMatchObject`, `deepStrictEqual`, chai's `deep`), which runs getters. Chai's
+ * `equal` compares with `===` unless `deep` is in the chain.
+ */
+function identityAssertion(call: ts.CallExpression): boolean {
+  let expectCall: ts.Expression = call;
+
+  while (!(ts.isCallExpression(expectCall) && isExpectCall(expectCall))) {
+    const next: ts.Expression = ts.isCallExpression(expectCall)
+      ? skipParens(expectCall.expression)
+      : ts.isPropertyAccessExpression(expectCall) || ts.isElementAccessExpression(expectCall)
+        ? skipParens(expectCall.expression)
+        : expectCall;
+
+    if (next === expectCall) break;
+    expectCall = next;
+  }
+
+  if (ts.isCallExpression(expectCall) && isExpectCall(expectCall)) {
+    const names = matcherNames(expectCall);
+    const last = names[names.length - 1];
+
+    return (
+      last !== undefined &&
+      (IDENTITY_ASSERTIONS.has(last) || last === 'equal' || last === 'equals') &&
+      names.slice(0, -1).every((name) => NEUTRAL_CHAIN_WORDS.has(name)) &&
+      // `expect(o).toBeInstanceOf(C)` hands `o` to `C[Symbol.hasInstance]`: plain only for a class of the standard
+      // library.
+      (!INSTANCE_ASSERTIONS.has(last) || defaultLibraryClass(lastMatcherCall(expectCall)?.arguments[0]))
+    );
+  }
+  const resolved = nodeAssertCall(call);
+
+  if (resolved !== undefined) return IDENTITY_ASSERTIONS.has(resolved.name);
+  const callee = skipParens(call.expression);
+  const name =
+    ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee)
+      ? memberName(callee)
+      : undefined;
+
+  // `assert.instanceOf(o, C)` (chai): as `toBeInstanceOf`.
+  return (
+    name !== undefined &&
+    IDENTITY_ASSERTIONS.has(name) &&
+    (!INSTANCE_ASSERTIONS.has(name) || defaultLibraryClass(call.arguments[1]))
+  );
+}
+
+/** The last call chained on `expect(…)`: the matcher call (`toBeInstanceOf(C)` in `expect(o).not.toBeInstanceOf(C)`). */
+function lastMatcherCall(expectCall: ts.CallExpression): ts.CallExpression | undefined {
+  let last: ts.CallExpression | undefined;
+
+  for (let current: ts.Node = expectCall; ; ) {
+    const parent = current.parent;
+
+    if (
+      (ts.isPropertyAccessExpression(parent) || ts.isCallExpression(parent)) &&
+      parent.expression === current
+    ) {
+      if (ts.isCallExpression(parent)) last = parent;
+      current = parent;
+    } else return last;
+  }
+}
+
+/**
+ * Whether an expression names a class of TypeScript's own default library (`Error`, `Object`), whose
+ * `Symbol.hasInstance` is the standard one; a package's or a hand-written `.d.ts`, or a class of the project or the
+ * test files, may declare one that does anything with what it is handed.
+ */
+function defaultLibraryClass(
+  expression: ts.Expression | undefined,
+  checker: ts.TypeChecker | undefined = runnerChecker,
+): boolean {
+  const value = expression && skipValueWrappers(expression);
+  const declarations =
+    value && ts.isIdentifier(value) ? (checker?.getSymbolAtLocation(value)?.declarations ?? []) : [];
+
+  return declarations.length > 0 && declarations.every((declaration) => defaultLibrary(declaration));
+}
+
+/**
+ * Whether one use of a helper's parameter only reads it as a plain value: compared or tested without coercion (`===`,
+ * `== null`, `typeof`, `!`, the left of `instanceof`), coerced when it is a primitive (arithmetic, `<`, a template), or
+ * handed to an assertion that reads it without running it
+ * (`expect(o).toBe(x)`, `expect(x).toEqual(o)`, `assert.equal(o, x)`). A value that flows on through `a || b` or
+ * `c ? a : b` is judged where it goes. Anything else may run code of it: a call or `new` of it or a member of it, a
+ * member read (a getter), destructuring, aliasing, storing, returning, spreading, iterating or awaiting it, and handing
+ * it to any other call, including an assertion that runs what it is given (`assert.throws(o)`) or calls it as a
+ * validator (`assert.throws(fn, o)`).
+ */
+function plainParameterUse(
+  reference: ts.Identifier,
+  given: ts.Type,
+  checker: ts.TypeChecker,
+  readable: boolean,
+): boolean {
+  let current: ts.Node = reference;
+  // The type of what `current` holds, as the call hands it: a member read is a plain read of a data property of it.
+  let type: ts.Type | undefined = given;
+  // Whether what `current` holds is shown to be a plain object, whose members can be read without running a trap.
+  let plain = readable;
+  const primitive = () => type !== undefined && primitiveType(type);
+
+  for (;;) {
+    const parent: ts.Node | undefined = current.parent;
+
+    if (!parent) return false;
+
+    // `c.limit` with `limit` a data property of what the call hands (not a getter, which may run project code): the
+    // value read is judged where it goes. A computed member (`c[key]`), a getter or an unknown type may run code.
+    // Only on what is shown to be a plain object (`readable`): a Proxy's `get` trap runs on any read.
+    if (
+      (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) &&
+      parent.expression === current
+    ) {
+      // A member of a primitive (`c.limit.toFixed(0)`) is the standard library's.
+      if (primitive()) return true;
+      const name = memberName(parent);
+      const property =
+        name !== undefined && type !== undefined && plain ? checker.getPropertyOfType(type, name) : undefined;
+
+      if (
+        property === undefined ||
+        property.flags & ts.SymbolFlags.Accessor ||
+        (property.declarations ?? []).some((declaration) => ts.isAccessor(declaration))
+      )
+        return false;
+      type = checker.getTypeOfSymbol(property);
+      // The next read is plain only when this member is itself a plain object written in place (`{ nested: { … } }`),
+      // never a Proxy or a value held elsewhere that it may hold (`o.nested.price`).
+      const declaration = property.valueDeclaration;
+      const initializer =
+        declaration !== undefined &&
+        (ts.isPropertyAssignment(declaration) || ts.isPropertyDeclaration(declaration)) &&
+        declaration.initializer !== undefined
+          ? skipValueWrappers(declaration.initializer)
+          : undefined;
+      plain =
+        primitiveType(type) ||
+        (initializer !== undefined &&
+          (ts.isObjectLiteralExpression(initializer) ||
+            ts.isArrayLiteralExpression(initializer) ||
+            ts.isNewExpression(initializer)) &&
+          plainObject(initializer, checker, 0));
+      current = parent;
+      continue;
+    }
+
+    if (valueWrapper(parent)) {
+      current = parent;
+      continue;
+    }
+
+    if (ts.isBinaryExpression(parent)) {
+      const operator = parent.operatorToken.kind;
+
+      // A test (`o && …`, `o, …`): an object is always truthy, so only a primitive flows on from the left.
+      if (
+        parent.left === current &&
+        (operator === ts.SyntaxKind.AmpersandAmpersandToken || operator === ts.SyntaxKind.CommaToken)
+      )
+        return true;
+
+      if (FLOWING_OPERATORS.has(operator)) {
+        current = parent;
+        continue;
+      }
+
+      // Written (`o = …`) rather than read.
+      if (parent.left === current && operator === ts.SyntaxKind.EqualsToken) return true;
+      // Compared without coercion: `===`, `!==`, `== null`, and the left of `instanceof` (the right's
+      // `Symbol.hasInstance` may run code).
+      const other = parent.left === current ? parent.right : parent.left;
+      const nullish =
+        other.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(other) && other.text === 'undefined');
+
+      if (
+        operator === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+        operator === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+        ((operator === ts.SyntaxKind.EqualsEqualsToken ||
+          operator === ts.SyntaxKind.ExclamationEqualsToken) &&
+          nullish) ||
+        (operator === ts.SyntaxKind.InstanceOfKeyword && parent.left === current)
+      )
+        return true;
+
+      // Any other operator, compound assignments too, turns an object into a primitive through its `valueOf`,
+      // `toString` or `Symbol.toPrimitive`, which may be project code: plain only on a primitive.
+      return (
+        primitive() &&
+        (PLAIN_OPERATORS.has(operator) ||
+          (parent.left === current &&
+            operator >= ts.SyntaxKind.FirstCompoundAssignment &&
+            operator <= ts.SyntaxKind.LastCompoundAssignment))
+      );
+    }
+
+    if (ts.isConditionalExpression(parent)) {
+      if (parent.condition === current) return true;
+      current = parent;
+      continue;
+    }
+
+    // `!o`, `typeof o`, `void o` and a bare `o;` read nothing of it; `+o`, `-o`, `~o`, `o++` coerce it.
+    if (
+      (ts.isPrefixUnaryExpression(parent) && parent.operator === ts.SyntaxKind.ExclamationToken) ||
+      ts.isTypeOfExpression(parent) ||
+      ts.isVoidExpression(parent) ||
+      ts.isExpressionStatement(parent)
+    )
+      return true;
+
+    if (ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent)) return primitive();
+
+    // A substitution of a template turns it into a string; a tag gets it as it is.
+    if (ts.isTemplateSpan(parent)) return !ts.isTaggedTemplateExpression(parent.parent.parent) && primitive();
+
+    if (
+      (ts.isIfStatement(parent) || ts.isWhileStatement(parent) || ts.isDoStatement(parent)) &&
+      parent.expression === current
+    )
+      return true;
+
+    if (ts.isForStatement(parent) && parent.condition === current) return true;
+
+    if (ts.isCallExpression(parent) && parent.arguments.some((argument) => argument === current)) {
+      // A matcher compares its argument, except a predicate matcher, which runs it (`expect(x).to.satisfy(o)`,
+      // `expect(x).toSatisfy(o)`; see `runsFunction`).
+      if (matcherCall(parent)) {
+        const callee = skipParens(parent.expression);
+        // A computed matcher name (`expect(x)[name](o)`) may be one.
+        const name =
+          ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee)
+            ? memberName(callee)
+            : undefined;
+
+        if (name === undefined || PREDICATE_MATCHERS.has(name)) return false;
+
+        // The constructor of `toBeInstanceOf(o)`: its `Symbol.hasInstance` runs.
+        if (INSTANCE_ASSERTIONS.has(name)) return primitive();
+
+        // A deep or structural comparison walks the members, so getters run: plain only on a primitive, or with an
+        // identity matcher (`toBe`).
+        return primitive() || identityAssertion(parent);
+      }
+
+      if (
+        !(isExpectCall(parent) || isAssertCall(parent)) ||
+        runCallbackArgument(parent) === current ||
+        assertValidatorArgument(parent) === current
+      )
+        return false;
+      const callee = skipParens(parent.expression);
+      const method =
+        ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee)
+          ? memberName(callee)
+          : undefined;
+
+      // `assert.instanceOf(value, o)` (chai): the constructor's `Symbol.hasInstance` runs.
+      if (method !== undefined && INSTANCE_ASSERTIONS.has(method) && parent.arguments[1] === current)
+        return primitive();
+
+      return primitive() || identityAssertion(parent);
+    }
+
+    return false;
+  }
+}
+
+/**
+ * Whether evaluating a parameter default may run project code, whatever value it gives: a call in it of project code,
+ * of a local function that reaches any, or of the standard library or a package handed a value that may be project
+ * code (`n = svc.price(1)`); a tagged template; a member read of a value that may be project code, which may be a getter
+ * (`n = svc.total`); and a coercion of one (`` `${svc}` ``, `svc + 1`, `+svc`).
+ */
+function defaultMayRunProject(initializer: ts.Expression, ctx: Ctx): boolean {
+  const { checker } = ctx;
+  const project = (value: ts.Expression) =>
+    !primitiveType(checker.getTypeAtLocation(value)) && mayBeProjectValue(value, ctx, new Set());
+
+  // A function written in it is only made, not run (`cb = () => svc.price(1)`), unless it is called right there
+  // (`(() => svc.price(1))()`); whether the helper calls it is judged with its body.
+  const deferred = (node: ts.Node) => {
+    for (
+      let child: ts.Node = node, current = node.parent;
+      current !== initializer.parent;
+      child = current, current = current.parent
+    ) {
+      // An instance field of a class written in it is set only when an instance is made (`class { n = svc.price(1) }`),
+      // as `inertEvaluation` reads a class.
+      if (
+        ts.isPropertyDeclaration(current) &&
+        current.initializer === child &&
+        !(ts.getModifiers(current) ?? []).some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword)
+      )
+        return true;
+
+      // A computed name (`[svc.key]() {}` in a class or object literal) is evaluated where it is written.
+      if (!isFunctionBody(current) || (current as ts.SignatureDeclaration).name === child) continue;
+      let callee: ts.Node = current;
+
+      while (ts.isParenthesizedExpression(callee.parent)) callee = callee.parent;
+
+      if (!(ts.isCallExpression(callee.parent) && callee.parent.expression === callee)) return true;
+    }
+
+    return false;
+  };
+
+  return [initializer, ...descendants(initializer)].some((node) => {
+    if (deferred(node)) return false;
+
+    if (ts.isTaggedTemplateExpression(node)) return true;
+
+    if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node))
+      return !plainMemberRead(node, ctx) && project(node.expression);
+
+    if (ts.isTemplateSpan(node)) return project(node.expression);
+
+    if (ts.isBinaryExpression(node))
+      return (
+        !NON_COERCING_OPERATORS.has(node.operatorToken.kind) && (project(node.left) || project(node.right))
+      );
+
+    // `!` only tests a value; `+`, `-` and `~` turn it into a number.
+    if (ts.isPrefixUnaryExpression(node))
+      return node.operator !== ts.SyntaxKind.ExclamationToken && project(node.operand);
+
+    if (!ts.isCallExpression(node) && !ts.isNewExpression(node)) return false;
+    const callee = skipValueWrappers(node.expression);
+    const kind = calleeKind(ts.isPropertyAccessExpression(callee) ? callee.name : callee, ctx);
+
+    // A local function reaching no project code of its own, an external one or a package's runs project code only
+    // through what it is handed (`run(() => svc.price(1))`, `pkg(svc)`).
+    return (
+      (kind !== 'external' && kind !== 'local') ||
+      (ts.isPropertyAccessExpression(callee) && mayBeProjectValue(callee.expression, ctx, new Set())) ||
+      (node.arguments ?? []).some((argument) =>
+        mayBeProjectValue(ts.isSpreadElement(argument) ? argument.expression : argument, ctx, new Set()),
+      )
+    );
+  });
+}
+
+/** Whether a node is a function whose body runs only when it is called: an arrow, a function, a method or an accessor. */
+function isFunctionBody(node: ts.Node): boolean {
+  return (
+    ts.isArrowFunction(node) ||
+    ts.isFunctionExpression(node) ||
+    ts.isFunctionDeclaration(node) ||
+    ts.isMethodDeclaration(node) ||
+    ts.isGetAccessorDeclaration(node) ||
+    ts.isSetAccessorDeclaration(node) ||
+    ts.isConstructorDeclaration(node)
+  );
+}
+
+/** Operators that run no code of their operands: identity comparisons, short-circuits and the comma. */
+const NON_COERCING_OPERATORS = new Set([
+  ts.SyntaxKind.EqualsEqualsEqualsToken,
+  ts.SyntaxKind.ExclamationEqualsEqualsToken,
+  ts.SyntaxKind.AmpersandAmpersandToken,
+  ts.SyntaxKind.BarBarToken,
+  ts.SyntaxKind.QuestionQuestionToken,
+  ts.SyntaxKind.CommaToken,
+  ts.SyntaxKind.EqualsToken,
+]);
+
+/**
+ * Whether a default inside a destructured parameter may be used for a call: unless the argument is an object or array
+ * literal holding, at that key or position, a value shown not to be `undefined`. A default deeper in the pattern, or
+ * one for an argument that is not such a literal, may be.
+ */
+function patternDefaultUsed(
+  element: ts.BindingElement,
+  argument: ts.Expression | null | undefined,
+  checker: ts.TypeChecker,
+): boolean {
+  const pattern = element.parent;
+  const value = argument ? skipValueWrappers(argument) : undefined;
+
+  if (value === undefined || !ts.isParameter(pattern.parent)) return true;
+
+  if (ts.isObjectBindingPattern(pattern) && ts.isObjectLiteralExpression(value)) {
+    const key = element.propertyName ?? element.name;
+
+    if (!ts.isIdentifier(key) && !ts.isStringLiteral(key)) return true;
+    // The last member that may stand for the key is the one that counts: a spread or a computed key may be any key,
+    // and an accessor, a method or a shorthand is not a value shown here.
+    const members = value.properties.filter((member) => {
+      if (ts.isSpreadAssignment(member)) return true;
+      const name = member.name;
+
+      return (
+        name === undefined ||
+        ts.isComputedPropertyName(name) ||
+        ((ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNumericLiteral(name)) &&
+          name.text === key.text)
+      );
+    });
+    const found = members[members.length - 1];
+
+    if (found === undefined || !ts.isPropertyAssignment(found) || ts.isComputedPropertyName(found.name))
+      return true;
+    const given = found.initializer;
+
+    return mayBeUndefined(given, checker);
+  }
+
+  if (ts.isArrayBindingPattern(pattern) && ts.isArrayLiteralExpression(value)) {
+    const index = pattern.elements.indexOf(element);
+
+    if (value.elements.slice(0, index + 1).some(ts.isSpreadElement)) return true;
+    const given = value.elements[index];
+
+    return given === undefined || ts.isOmittedExpression(given) || mayBeUndefined(given, checker);
+  }
+
+  return true;
+}
+
+/**
+ * Whether a call hands a local helper a value that may be project code, to a parameter the helper may run code of
+ * (`function checkObj(o) { o.price(1) }` called as `checkObj(svc)`): what that runs, the helper's analysis does not
+ * resolve. A value may be project code unless it is shown not to be (see `mayBeProjectValue`); a parameter may run it
+ * unless every use of it only reads it as a plain value (see `plainParameterUse`). A destructured parameter, a rest
+ * parameter and `arguments` count as running what they get.
+ */
+function projectValueCalledThroughParameter(node: Invocation, body: ts.Node, ctx: Ctx): boolean {
+  const fn = body.parent;
+
+  if (!fn || !isFunctionLike(fn)) return false;
+  const { checker } = ctx;
+  const nodes = descendants(fn);
+  // Its own `arguments` (an arrow has none: one in it is an outer function's).
+  const ownArguments = readsArguments(fn);
+  const mayRun = (parameter: ts.ParameterDeclaration, given: ts.Type, readable: boolean): boolean => {
+    const name = parameter.name;
+
+    if (!ts.isIdentifier(name)) return true;
+    const symbol = checker.getSymbolAtLocation(name);
+
+    if (symbol === undefined) return true;
+
+    return nodes.some((each) => {
+      if (!ts.isIdentifier(each) || each === name || each.text !== name.text) return false;
+      const parent = each.parent;
+      const referenced =
+        ts.isShorthandPropertyAssignment(parent) && parent.name === each
+          ? checker.getShorthandAssignmentValueSymbol(parent)
+          : checker.getSymbolAtLocation(each);
+
+      return (
+        referenced === symbol && !inTypePosition(each) && !plainParameterUse(each, given, checker, readable)
+      );
+    });
+  };
+  const last = fn.parameters[fn.parameters.length - 1];
+  const rest = last?.dotDotDotToken !== undefined ? fn.parameters.length - 1 : undefined;
+  /** The parameters filling positions `from` up to `to` (exclusive; undefined: every later one). */
+  const receiving = (from: number, to: number | undefined): ts.ParameterDeclaration[] => {
+    const start = rest !== undefined ? Math.min(from, rest) : from;
+
+    if (to === undefined) return fn.parameters.slice(start);
+
+    return fn.parameters.slice(start, rest !== undefined ? Math.max(Math.min(to, rest), start + 1) : to);
+  };
+  // Where each argument lands at run time. A spread of known length (a tuple, or a `const` array literal without
+  // spreads) moves the later arguments by that length; one of unknown length may hold any number of values, so every
+  // later argument may land at or after the position it would have without it.
+  let position = 0;
+  // Only the arguments of a call are mapped; what `new`, a tagged template or a JSX element hands each parameter is not
+  // known here, so every default of the helper may be used.
+  let exact = ts.isCallExpression(node);
+
+  // The value each runtime position gets, as far as known (`null`: something not known).
+  const landed: (ts.Expression | null)[] = [];
+  const fromArguments = (ts.isCallExpression(node) ? node.arguments : []).some((argument) => {
+    const spread = ts.isSpreadElement(argument);
+    const value = spread ? argument.expression : argument;
+    const length = spread ? knownLength(value, checker) : 1;
+    const from = position;
+    const to = exact && length !== undefined ? position + length : undefined;
+
+    // What lands at each position: the argument, an element of a spread, or not known.
+    if (exact && !spread) landed[position] = value;
+    else if (exact && length !== undefined) {
+      const list = constArrayLiteral(value);
+
+      for (let offset = 0; offset < length; offset++) {
+        const element = ts.isArrayLiteralExpression(list) ? list.elements[offset] : undefined;
+        landed[position + offset] =
+          element && !ts.isSpreadElement(element) && !ts.isOmittedExpression(element) ? element : null;
+      }
+    }
+
+    if (length === undefined) exact = false;
+    else position += length;
+
+    // Evaluating the argument may run project code itself (`check(svc.price)` with a getter, `check(+svc)`,
+    // `check(await thenable)`), whatever the value it gives: unless it is shown inert, the call is opaque.
+    if (!inertEvaluation(value, ctx)) return true;
+
+    // A primitive (`const two = 2`) has only the methods of the standard library, which run no project code.
+    if ((!spread && builtinValue(value, checker)) || !mayBeProjectValue(value, ctx, new Set())) return false;
+
+    // Spreading anything but an array literal runs its iterator (`check(...svc)`), which may be project code.
+    if (spread && !ts.isArrayLiteralExpression(constArrayLiteral(value))) return true;
+    const given = checker.getTypeAtLocation(value);
+    // A member read of it is plain only when it is shown to be a plain object, never a Proxy.
+    const readable = !spread && plainObject(value, checker, 0) && descriptorsFixed(value, ctx);
+
+    // A spread hands its elements, never the list itself.
+    return (
+      ownArguments ||
+      receiving(from, to).some((parameter) =>
+        mayRun(
+          parameter,
+          spread ? (checker.getIndexTypeOfType(given, ts.IndexKind.Number) ?? checker.getAnyType()) : given,
+          readable,
+        ),
+      )
+    );
+  });
+
+  if (fromArguments) return true;
+
+  // A default inside a destructured parameter (`function check({ o = svc } = {})`, `([a = svc])`) is the value
+  // whenever what is destructured lacks it, which is not known from the call: one that may be project code, or whose
+  // evaluation may run some, may be what the helper uses.
+  // Only one that may be used for this call (see `patternDefaultUsed`).
+  const patternDefault = (initializer: ts.Expression, argument: ts.Expression | null | undefined) =>
+    patternDefaultUsed(initializer.parent as ts.BindingElement, argument, checker) &&
+    (!inertEvaluation(initializer, ctx) ||
+      defaultMayRunProject(initializer, ctx) ||
+      (!builtinValue(initializer, checker) && mayBeProjectValue(initializer, ctx, new Set())));
+
+  // What is destructured: the argument, or the parameter's own default when the argument may be missing or `undefined`
+  // (`function check({ n = svc.price(1) } = { n: 2 })` called `check()`); both when either may be.
+  const destructured = (
+    parameter: ts.ParameterDeclaration,
+    index: number,
+  ): (ts.Expression | null | undefined)[] => {
+    const argument = index < position || exact ? landed[index] : null;
+
+    if (argument === undefined) return [parameter.initializer];
+
+    if (argument !== null && !mayBeUndefined(argument, checker)) return [argument];
+
+    return parameter.initializer ? [argument, parameter.initializer] : [argument];
+  };
+
+  if (
+    fn.parameters.some(
+      (parameter, index) =>
+        !ts.isIdentifier(parameter.name) &&
+        patternDefaults(parameter.name).some((initializer) =>
+          destructured(parameter, index).some((value) => patternDefault(initializer, value)),
+        ),
+    )
+  )
+    return true;
+
+  // A default (`function check(o = svc)`) is the value when the argument is missing or may be `undefined`
+  // (`check()`, `check(absent)`): judged as an argument would be.
+  return fn.parameters.some((parameter, index) => {
+    if (parameter.initializer === undefined || parameter.dotDotDotToken) return false;
+    // After a spread of unknown length, any parameter may be missing; before it, what lands there decides.
+    const argument = index < position || exact ? landed[index] : null;
+
+    if (argument !== undefined && argument !== null && !mayBeUndefined(argument, checker)) return false;
+    const value = parameter.initializer;
+
+    if (!inertEvaluation(value, ctx) || defaultMayRunProject(value, ctx)) return true;
+
+    if (builtinValue(value, checker) || !mayBeProjectValue(value, ctx, new Set())) return false;
+
+    return ownArguments || mayRun(parameter, checker.getTypeAtLocation(value), false);
+  });
+}
+
+/** The defaults written inside a binding pattern, at any depth (`{ o = svc, inner: [a = 1] }`). */
+function patternDefaults(pattern: ts.BindingPattern): ts.Expression[] {
+  return pattern.elements.flatMap((element) => {
+    if (ts.isOmittedExpression(element)) return [];
+    const nested = ts.isIdentifier(element.name) ? [] : patternDefaults(element.name);
+
+    return element.initializer ? [element.initializer, ...nested] : nested;
+  });
+}
+
+/** Whether an argument may be `undefined` (so that a parameter's default applies): its type allows it, or is not known. */
+function mayBeUndefined(argument: ts.Expression, checker: ts.TypeChecker): boolean {
+  if (ts.isSpreadElement(argument)) return true;
+  const type = checker.getTypeAtLocation(argument);
+  const allows = (each: ts.Type): boolean =>
+    each.isUnion()
+      ? each.types.some(allows)
+      : (each.flags &
+          (ts.TypeFlags.Undefined | ts.TypeFlags.Void | ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !==
+        0;
+
+  return allows(type);
+}
+
+/**
+ * Whether evaluating an expression is shown to run no project code implicitly. Only syntax known to be inert counts:
+ * literals, names, function literals (defined, not run), `(…)`, `as`, `satisfies` and `!`; member reads shown to be
+ * plain (see `plainMemberRead`) or of values that are not project code; operators that coerce nothing (`===`, `!==`,
+ * `&&`, `||`, `??`, `!`, `typeof`, `void`, `== null`, `c ? a : b`) or coerce only primitives or values that are not
+ * project code; templates of such values; array and object literals of inert parts, spreading only values that are not
+ * project code; `await` of a value that is not project code or of a native promise; and calls and `new`, which are
+ * explicit and read as calls themselves (their callee and arguments must be inert, and a function of the standard
+ * library or a package may be handed nothing that may be project code). Anything else may: a tagged template,
+ * `yield`, `delete`, `in`, `instanceof` with a constructor that may be project code, a spread or coercion of a value
+ * that may be project code, an assignment, or any syntax not listed.
+ */
+function inertEvaluation(expression: ts.Expression, ctx: Ctx): boolean {
+  const { checker } = ctx;
+  const notProject = (operand: ts.Expression) =>
+    primitiveType(checker.getTypeAtLocation(operand)) || !mayBeProjectValue(operand, ctx, new Set());
+  const nullish = (operand: ts.Expression) => {
+    const value = skipValueWrappers(operand);
+
+    return value.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(value) && value.text === 'undefined');
+  };
+  const inert = (node: ts.Expression): boolean => {
+    const value = skipValueWrappers(node);
+
+    if (
+      ts.isLiteralExpression(value) ||
+      ts.isNoSubstitutionTemplateLiteral(value) ||
+      ts.isIdentifier(value) ||
+      ts.isArrowFunction(value) ||
+      ts.isFunctionExpression(value) ||
+      value.kind === ts.SyntaxKind.TrueKeyword ||
+      value.kind === ts.SyntaxKind.FalseKeyword ||
+      value.kind === ts.SyntaxKind.NullKeyword ||
+      value.kind === ts.SyntaxKind.ThisKeyword
+    )
+      return true;
+
+    if (ts.isPropertyAccessExpression(value) || ts.isElementAccessExpression(value)) {
+      if (!inert(value.expression)) return false;
+
+      if (
+        ts.isElementAccessExpression(value) &&
+        !(inert(value.argumentExpression) && notProject(value.argumentExpression))
+      )
+        return false;
+
+      return !mayBeProjectValue(value.expression, ctx, new Set()) || plainMemberRead(value, ctx);
+    }
+
+    if (ts.isPrefixUnaryExpression(value)) {
+      if (value.operator === ts.SyntaxKind.PlusPlusToken || value.operator === ts.SyntaxKind.MinusMinusToken)
+        return false;
+
+      return (
+        inert(value.operand) &&
+        (value.operator === ts.SyntaxKind.ExclamationToken || notProject(value.operand))
+      );
+    }
+
+    if (ts.isTypeOfExpression(value) || ts.isVoidExpression(value)) return inert(value.expression);
+
+    if (ts.isBinaryExpression(value)) {
+      const operator = value.operatorToken.kind;
+
+      if (!inert(value.left) || !inert(value.right)) return false;
+
+      if (
+        operator === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+        operator === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+        operator === ts.SyntaxKind.AmpersandAmpersandToken ||
+        operator === ts.SyntaxKind.BarBarToken ||
+        operator === ts.SyntaxKind.QuestionQuestionToken ||
+        operator === ts.SyntaxKind.CommaToken
+      )
+        return true;
+
+      if (
+        (operator === ts.SyntaxKind.EqualsEqualsToken || operator === ts.SyntaxKind.ExclamationEqualsToken) &&
+        (nullish(value.left) || nullish(value.right))
+      )
+        return true;
+
+      // `instanceof` reads nothing of its left; its right's `Symbol.hasInstance` runs.
+      if (operator === ts.SyntaxKind.InstanceOfKeyword) return notProject(value.right);
+
+      // Comparisons and arithmetic: both turned into primitives. `in` and assignments are not inert.
+      return (
+        PLAIN_OPERATORS.has(operator) &&
+        operator !== ts.SyntaxKind.InKeyword &&
+        notProject(value.left) &&
+        notProject(value.right)
+      );
+    }
+
+    if (ts.isConditionalExpression(value))
+      return inert(value.condition) && inert(value.whenTrue) && inert(value.whenFalse);
+
+    if (ts.isTemplateExpression(value))
+      return value.templateSpans.every((span) => inert(span.expression) && notProject(span.expression));
+
+    const spreadInert = (operand: ts.Expression) =>
+      inert(operand) && !mayBeProjectValue(operand, ctx, new Set());
+
+    if (ts.isArrayLiteralExpression(value))
+      return value.elements.every((element) =>
+        ts.isOmittedExpression(element)
+          ? true
+          : ts.isSpreadElement(element)
+            ? spreadInert(element.expression)
+            : inert(element),
+      );
+
+    if (ts.isObjectLiteralExpression(value))
+      return value.properties.every((property) => {
+        if (property.name && ts.isComputedPropertyName(property.name))
+          if (!(inert(property.name.expression) && notProject(property.name.expression))) return false;
+
+        if (ts.isPropertyAssignment(property)) return inert(property.initializer);
+
+        // A spread reads every property, getters included.
+        if (ts.isSpreadAssignment(property)) return spreadInert(property.expression);
+
+        // A shorthand reads a name; a method or accessor is defined, not run.
+        return true;
+      });
+
+    // A class written in place runs, where it is written, only its `extends` clause, computed names, static field
+    // initializers, static blocks and decorators; its constructor, methods and instance fields run later, if at all.
+    if (ts.isClassExpression(value)) {
+      if ((ts.getDecorators(value) ?? []).length > 0) return false;
+      const heritage = (value.heritageClauses ?? []).flatMap((clause) =>
+        clause.token === ts.SyntaxKind.ExtendsKeyword ? clause.types.map((type) => type.expression) : [],
+      );
+
+      return (
+        heritage.every((base) => inert(base) && notProject(base)) &&
+        value.members.every((member) => {
+          if (ts.isClassStaticBlockDeclaration(member)) return false;
+
+          if (ts.canHaveDecorators(member) && (ts.getDecorators(member) ?? []).length > 0) return false;
+
+          if (member.name && ts.isComputedPropertyName(member.name))
+            if (!(inert(member.name.expression) && notProject(member.name.expression))) return false;
+          const isStatic = ts.canHaveModifiers(member)
+            ? (ts.getModifiers(member) ?? []).some(
+                (modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword,
+              )
+            : false;
+
+          // A static field is set, its initializer run, where the class is: only what runs no call at all.
+          if (ts.isPropertyDeclaration(member) && isStatic && member.initializer)
+            return (
+              inert(member.initializer) &&
+              ![member.initializer, ...descendants(member.initializer)].some(
+                (node) =>
+                  ts.isCallExpression(node) ||
+                  ts.isNewExpression(node) ||
+                  ts.isTaggedTemplateExpression(node),
+              )
+            );
+
+          return true;
+        })
+      );
+    }
+
+    if (ts.isAwaitExpression(value)) {
+      if (!inert(value.expression)) return false;
+      const symbol = checker.getTypeAtLocation(value.expression).getSymbol();
+      // A native promise's `then` is the standard library's; any other thenable's may be project code.
+      const native =
+        symbol?.getName() === 'Promise' &&
+        (symbol.declarations ?? []).some((declaration) => declaration.getSourceFile().isDeclarationFile);
+
+      return native || notProject(value.expression);
+    }
+
+    // A call or `new` is explicit, and read as a call itself: what it reads and is handed must be inert. A function of
+    // the standard library or a package may run what it is handed implicitly (`String(svc)`, `JSON.stringify(svc)`,
+    // `Array.from(svcs)`), so it may be handed, or called on, nothing that may be project code.
+    if (ts.isCallExpression(value) || ts.isNewExpression(value)) {
+      const callee = skipValueWrappers(value.expression);
+      const member =
+        ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee) ? callee : undefined;
+      const calleeInert = member
+        ? inert(member.expression) &&
+          (!ts.isElementAccessExpression(member) ||
+            (inert(member.argumentExpression) && notProject(member.argumentExpression)))
+        : inert(callee);
+      const handed = [...(value.arguments ?? [])];
+
+      if (
+        !calleeInert ||
+        !handed.every((argument) =>
+          ts.isSpreadElement(argument) ? spreadInert(argument.expression) : inert(argument),
+        )
+      )
+        return false;
+
+      const kind = calleeKind(
+        member ? (ts.isPropertyAccessExpression(member) ? member.name : member.argumentExpression) : callee,
+        ctx,
+      );
+
+      // A project function: a call of it the inventory reads. A function of the test files: inert only when nothing
+      // it does, through other local functions too, may reach project code.
+      if (kind === 'project' || kind === 'local') return true;
+
+      if (kind === 'impure') return false;
+
+      // Not known (a parameter, a value): only when it is not project code itself.
+      if (kind === 'unknown') return !mayBeProjectValue(callee, ctx, new Set());
+
+      return [...handed, ...(member ? [member.expression] : [])].every((each) =>
+        notProject(ts.isSpreadElement(each) ? each.expression : each),
+      );
+    }
+
+    return false;
+  };
+  return inert(expression);
+}
+
+/**
+ * What a called function is: `project` code; the standard library's or a package's (`external`, also a global not
+ * declared at all); a function of the test files that reaches no project code (`local`) or may (`impure`, see
+ * `localFunctionPure`); or `unknown` (a parameter, a value held somewhere).
+ */
+function calleeKind(name: ts.Node, ctx: Ctx): 'project' | 'external' | 'local' | 'impure' | 'unknown' {
+  const { checker } = ctx;
+  let symbol = checker.getSymbolAtLocation(name);
+
+  try {
+    if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+  } catch {
+    return 'unknown';
+  }
+  const declarations = symbol?.declarations ?? [];
+
+  if (declarations.length === 0) return 'external';
+
+  if (
+    declarations.some((declaration) => ctx.projectSet.has(path.resolve(declaration.getSourceFile().fileName)))
+  )
+    return 'project';
+  const external = (declaration: ts.Node) => {
+    const file = declaration.getSourceFile();
+
+    return file.isDeclarationFile || path.resolve(file.fileName).split(path.sep).includes('node_modules');
+  };
+
+  if (declarations.every(external)) return 'external';
+  const functions = declarations.map(localFunctionOf);
+
+  if (functions.some((fn) => fn === undefined)) return 'unknown';
+
+  return functions.every((fn) => fn !== undefined && localFunctionPure(fn, ctx, 0, new Set()))
+    ? 'local'
+    : 'impure';
+}
+
+/** The function a declaration of the test files names: a function or method, or a variable or property holding one. */
+function localFunctionOf(declaration: ts.Node): ts.FunctionLikeDeclaration | undefined {
+  if (
+    ts.isFunctionDeclaration(declaration) ||
+    ts.isMethodDeclaration(declaration) ||
+    ts.isFunctionExpression(declaration) ||
+    ts.isArrowFunction(declaration)
+  )
+    return declaration;
+  const initializer =
+    (ts.isVariableDeclaration(declaration) ||
+      ts.isPropertyAssignment(declaration) ||
+      ts.isPropertyDeclaration(declaration)) &&
+    declaration.initializer
+      ? skipValueWrappers(declaration.initializer)
+      : undefined;
+
+  return initializer && (ts.isArrowFunction(initializer) || ts.isFunctionExpression(initializer))
+    ? initializer
+    : undefined;
+}
+
+/**
+ * Whether a local function reaches no project code: no name in it, declared outside it, may stand for project code
+ * (see `identifierMayBeProject`), and every local function it names is such a function too, followed up to
+ * `ALIAS_DEPTH` deep. A cycle or a deeper chain is not shown pure.
+ */
+function localFunctionPure(
+  fn: ts.FunctionLikeDeclaration,
+  ctx: Ctx,
+  depth: number,
+  visiting: Set<ts.Node>,
+): boolean {
+  const { checker } = ctx;
+
+  if (ctx.projectSet.has(path.resolve(fn.getSourceFile().fileName))) return false;
+  const known = PURE_FUNCTIONS.get(fn);
+
+  if (known !== undefined) return known;
+
+  // A cycle, a chain too deep, or the work spent: not shown pure, and an answer that does not finish the analysis.
+  if (depth > ALIAS_DEPTH || visiting.has(fn) || IN_PROGRESS.has(fn) || !spendWork()) {
+    provisionalAnswers++;
+
+    return false;
+  }
+  visiting.add(fn);
+  IN_PROGRESS.add(fn);
+  const before = provisionalAnswers;
+
+  try {
+    const pure = descendants(fn).every((each) => {
+      if (!ts.isIdentifier(each) || inTypePosition(each)) return true;
+      const parent = each.parent;
+
+      if (
+        (ts.isPropertyAccessExpression(parent) && parent.name === each) ||
+        ((ts.isPropertyAssignment(parent) ||
+          ts.isMethodDeclaration(parent) ||
+          ts.isPropertyDeclaration(parent) ||
+          ts.isGetAccessorDeclaration(parent) ||
+          ts.isSetAccessorDeclaration(parent)) &&
+          parent.name === each) ||
+        (ts.isBindingElement(parent) && parent.propertyName === each) ||
+        ts.isQualifiedName(parent)
+      )
+        return true;
+      const symbol =
+        ts.isShorthandPropertyAssignment(parent) && parent.name === each
+          ? checker.getShorthandAssignmentValueSymbol(parent)
+          : checker.getSymbolAtLocation(each);
+      const declarations = symbol?.declarations ?? [];
+
+      // Its own parameters, locals and name.
+      if (
+        declarations.length > 0 &&
+        declarations.every(
+          (declaration) => contains(fn, declaration) || declaration === fn || declaration === fn.parent,
+        )
+      )
+        return true;
+      const local = declarations.length === 1 ? localFunctionOf(declarations[0] as ts.Node) : undefined;
+
+      // Another function of the test files: pure only if it is too.
+      if (
+        local !== undefined &&
+        !local.getSourceFile().isDeclarationFile &&
+        !ctx.projectSet.has(path.resolve(local.getSourceFile().fileName))
+      )
+        return localFunctionPure(local, ctx, depth + 1, visiting);
+
+      return !identifierMayBeProject(each, ctx, new Set());
+    });
+
+    // Kept only when no answer within it stood in for an analysis not finished.
+    if (provisionalAnswers === before) PURE_FUNCTIONS.set(fn, pure);
+
+    return pure;
+  } finally {
+    visiting.delete(fn);
+    IN_PROGRESS.delete(fn);
+  }
+}
+
+/**
+ * Local functions judged by `localFunctionPure` with an answer that does not rest on one not finished (a cycle, a
+ * chain cut short, the work spent): the same function reached again, from anywhere, is not judged again. Nodes belong
+ * to one program, so a node is a key for that program only.
+ */
+const PURE_FUNCTIONS = new WeakMap<ts.Node, boolean>();
+/** How many answers stood in for an analysis not finished (see `PURE_FUNCTIONS`). */
+let provisionalAnswers = 0;
+/** Analyses `localFunctionPure` and `storesProjectValue` may still start under the outermost one in progress. */
+let workLeft = 0;
+const WORK_LIMIT = 20_000;
+
+/** Takes one unit of the work shared by the analyses in progress, starting afresh at the outermost one. */
+function spendWork(): boolean {
+  if (IN_PROGRESS.size === 0) workLeft = WORK_LIMIT;
+
+  return workLeft-- > 0;
+}
+
+/**
+ * Whether a member read is a plain data read: of a module namespace or an enum, or of a declared data property (not an
+ * accessor) of a value shown to be a plain object whose properties nothing can redefine (see `descriptorsFixed`).
+ */
+function plainMemberRead(
+  access: ts.PropertyAccessExpression | ts.ElementAccessExpression,
+  ctx: Ctx,
+): boolean {
+  const { checker } = ctx;
+  const receiver = skipValueWrappers(access.expression);
+  let holder = ts.isIdentifier(receiver) ? checker.getSymbolAtLocation(receiver) : undefined;
+
+  try {
+    if (holder && holder.flags & ts.SymbolFlags.Alias) holder = checker.getAliasedSymbol(holder);
+  } catch {
+    return false;
+  }
+
+  // `project.svc` with `project` a namespace import, `Alg.RS256` with `Alg` an enum: no code runs.
+  if (holder && holder.flags & (ts.SymbolFlags.ValueModule | ts.SymbolFlags.Enum)) return true;
+  const key = ts.isPropertyAccessExpression(access) ? access.name : access.argumentExpression;
+  const property = checker.getSymbolAtLocation(key);
+
+  return (
+    property !== undefined &&
+    !(property.flags & ts.SymbolFlags.Accessor) &&
+    (property.declarations ?? []).length > 0 &&
+    (property.declarations ?? []).every(
+      (declaration) =>
+        ts.isPropertyAssignment(declaration) ||
+        ts.isShorthandPropertyAssignment(declaration) ||
+        ts.isPropertyDeclaration(declaration),
+    ) &&
+    plainObject(receiver, checker, 0) &&
+    descriptorsFixed(receiver, ctx)
+  );
+}
+
+/**
+ * Whether nothing can redefine the properties of a value or replace its prototype, so that its declared data properties
+ * stay data properties: an object written inline, or a `const` of a test file holding one, in a file that defines no
+ * property (`Object.defineProperty`, `__defineGetter__`, `setPrototypeOf`) and through which it never escapes (only
+ * its members are used, or it is handed to local functions). A value declared in project code may be redefined there
+ * or by anyone it is handed to, so it never is.
+ */
+function descriptorsFixed(expression: ts.Expression, ctx: Ctx): boolean {
+  const { checker } = ctx;
+  let value = skipValueWrappers(expression);
+
+  while (ts.isPropertyAccessExpression(value) || ts.isElementAccessExpression(value))
+    value = skipValueWrappers(value.expression);
+
+  if (ts.isObjectLiteralExpression(value) || ts.isArrayLiteralExpression(value) || ts.isNewExpression(value))
+    return !DESCRIPTOR_TEXT.test(value.getSourceFile().text);
+
+  if (!ts.isIdentifier(value)) return false;
+  let symbol = checker.getSymbolAtLocation(value);
+
+  try {
+    if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+  } catch {
+    return false;
+  }
+  const declaration = symbol?.valueDeclaration;
+
+  if (!symbol || !declaration || !ts.isVariableDeclaration(declaration) || !ts.isIdentifier(declaration.name))
+    return false;
+  const source = declaration.getSourceFile();
+  const fileName = path.resolve(source.fileName);
+
+  if (
+    ctx.projectSet.has(fileName) ||
+    source.isDeclarationFile ||
+    fileName.split(path.sep).includes('node_modules') ||
+    (ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) === 0 ||
+    DESCRIPTOR_TEXT.test(source.text)
+  )
+    return false;
+  const name = declaration.name;
+
+  return identifiersNamed(source, name.text).every((node) => {
+    if (node === name) return true;
+
+    if (
+      (ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
+        ? checker.getShorthandAssignmentValueSymbol(node.parent)
+        : checker.getSymbolAtLocation(node)) !== symbol
+    )
+      return true;
+    let use: ts.Node = node;
+    let member = false;
+
+    // Through its members (`box.holder`), which hold objects of its own whose descriptors count as much.
+    for (;;) {
+      const parent = use.parent;
+
+      if (valueWrapper(parent)) use = parent;
+      else if (
+        (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) &&
+        parent.expression === use
+      ) {
+        use = parent;
+        member = true;
+      } else break;
+    }
+    const parent = use.parent;
+
+    // Handed to a function of the test files whose parameter it lands on hands it nowhere it may be redefined: not to
+    // project code, a package or a call not known, nor aliased or stored (see `calleeMayStore`).
+    if (ts.isCallExpression(parent) && parent.arguments.some((argument) => argument === use)) {
+      const callee = skipParens(parent.expression);
+      const target = ts.isIdentifier(callee)
+        ? checker.getSymbolAtLocation(callee)?.valueDeclaration
+        : undefined;
+      const fn =
+        target && ts.isVariableDeclaration(target) && target.initializer
+          ? skipValueWrappers(target.initializer)
+          : target;
+
+      return (
+        (member && primitiveType(checker.getTypeAtLocation(use))) ||
+        (fn !== undefined &&
+          isFunctionLike(fn) &&
+          !ctx.projectSet.has(path.resolve(fn.getSourceFile().fileName)) &&
+          !fn.getSourceFile().isDeclarationFile &&
+          !DESCRIPTOR_TEXT.test(fn.getSourceFile().text) &&
+          !calleeMayStore(parent, use as ts.Expression, ctx, new Set()))
+      );
+    }
+
+    if (!member) return false;
+
+    // A member read, written or called: a method of a primitive, or one of an object literal of the test files that
+    // hands its `this` nowhere, called; a member written; a primitive read or a read only as a value. One that is an
+    // object, handed to project code or a package (`svc.install(box.holder)`), aliased or stored, or any other method
+    // called, may have its properties redefined there.
+    return (
+      (ts.isCallExpression(parent) &&
+        parent.expression === use &&
+        (ts.isPropertyAccessExpression(use) || ts.isElementAccessExpression(use)) &&
+        (primitiveType(checker.getTypeAtLocation(use.expression)) || literalMethodKeepsThis(use, ctx))) ||
+      (ts.isBinaryExpression(parent) &&
+        parent.left === use &&
+        parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+        parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment) ||
+      primitiveType(checker.getTypeAtLocation(use)) ||
+      (primitiveUse(use) && !handedToHasInstance(use, checker))
+    );
+  });
+}
+
+/**
+ * Whether a method called (`box.inner.wire()`) is a function written in an object literal of the test files that hands
+ * its `this` nowhere: it reads `arguments` not, and uses `this` only to read a primitive member or write a member.
+ */
+function literalMethodKeepsThis(
+  access: ts.PropertyAccessExpression | ts.ElementAccessExpression,
+  ctx: Ctx,
+): boolean {
+  const { checker } = ctx;
+  const key = ts.isPropertyAccessExpression(access) ? access.name : access.argumentExpression;
+  const declarations = checker.getSymbolAtLocation(key)?.declarations ?? [];
+
+  return (
+    declarations.length > 0 &&
+    declarations.every((declaration) => {
+      const fn = ts.isPropertyAssignment(declaration)
+        ? skipValueWrappers(declaration.initializer)
+        : ts.isMethodDeclaration(declaration)
+          ? declaration
+          : undefined;
+
+      if (
+        fn === undefined ||
+        !(ts.isMethodDeclaration(fn) || ts.isFunctionExpression(fn)) ||
+        !ts.isObjectLiteralExpression(declaration.parent) ||
+        ctx.projectSet.has(path.resolve(fn.getSourceFile().fileName)) ||
+        fn.getSourceFile().isDeclarationFile ||
+        readsArguments(fn)
+      )
+        return false;
+
+      return descendants(fn).every((node) => {
+        if (node.kind !== ts.SyntaxKind.ThisKeyword) return true;
+
+        // A `this` of a function nested in it is that function's own.
+        if (findThisOwner(node) !== fn) return true;
+        let use: ts.Node = node;
+
+        while (valueWrapper(use.parent)) use = use.parent;
+        const parent = use.parent;
+
+        if (
+          !(ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) ||
+          parent.expression !== use
+        )
+          return false;
+        const outer = parent.parent;
+
+        return (
+          (ts.isBinaryExpression(outer) &&
+            outer.left === parent &&
+            outer.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+            outer.operatorToken.kind <= ts.SyntaxKind.LastAssignment) ||
+          primitiveType(checker.getTypeAtLocation(parent))
+        );
+      });
+    })
+  );
+}
+
+/** The function whose `this` a `this` is: the nearest enclosing one that is not an arrow. */
+function findThisOwner(node: ts.Node): ts.Node | undefined {
+  return ts.findAncestor(
+    node.parent,
+    (ancestor) =>
+      (isFunctionLike(ancestor) && !ts.isArrowFunction(ancestor)) ||
+      ts.isGetAccessorDeclaration(ancestor) ||
+      ts.isSetAccessorDeclaration(ancestor) ||
+      ts.isConstructorDeclaration(ancestor) ||
+      ts.isClassDeclaration(ancestor) ||
+      ts.isClassExpression(ancestor),
+  );
+}
+
+/** Text of a file that may define or redefine properties, or replace a prototype. */
+const DESCRIPTOR_TEXT =
+  /\b(?:defineProperty|defineProperties|__defineGetter__|__defineSetter__|setPrototypeOf|__proto__)\b/;
+
+/**
+ * Whether a value is shown to be a plain object, whose member reads run no trap: an object or array literal, `new` of a class
+ * other than `Proxy`, or a `const` (also imported, or a member of an object literal) holding one.
+ */
+function plainObject(expression: ts.Expression, checker: ts.TypeChecker, depth: number): boolean {
+  const value = skipValueWrappers(expression);
+
+  if (depth > ALIAS_DEPTH) return false;
+
+  if (ts.isObjectLiteralExpression(value) || ts.isArrayLiteralExpression(value)) return true;
+
+  if (ts.isNewExpression(value)) {
+    const callee = skipValueWrappers(value.expression);
+
+    return ts.isIdentifier(callee) && callee.text !== 'Proxy' && proxyFree(callee, checker);
+  }
+  const named = ts.isPropertyAccessExpression(value)
+    ? value.name
+    : ts.isIdentifier(value)
+      ? value
+      : undefined;
+
+  if (named === undefined) return false;
+  let symbol = checker.getSymbolAtLocation(named);
+
+  try {
+    if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+  } catch {
+    return false;
+  }
+  const declaration = symbol?.valueDeclaration;
+
+  if (declaration && ts.isPropertyAssignment(declaration))
+    return plainObject(declaration.initializer, checker, depth + 1);
+
+  return (
+    declaration !== undefined &&
+    ts.isVariableDeclaration(declaration) &&
+    (ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) !== 0 &&
+    declaration.initializer !== undefined &&
+    plainObject(declaration.initializer, checker, depth + 1)
+  );
+}
+
+/**
+ * Whether a class named in `new` is declared as a class (not the global `Proxy` under another name) whose constructors
+ * return nothing (`return new Proxy(this, …)` would replace the instance) and that extends no other class.
+ */
+function proxyFree(callee: ts.Identifier, checker: ts.TypeChecker): boolean {
+  let symbol = checker.getSymbolAtLocation(callee);
+
+  try {
+    if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+  } catch {
+    return false;
+  }
+
+  const declarations = symbol?.declarations ?? [];
+
+  return (
+    declarations.length > 0 &&
+    declarations.every(
+      (declaration) =>
+        ts.isClassDeclaration(declaration) &&
+        // A base class may return anything from its constructor.
+        !declaration.heritageClauses?.some((clause) => clause.token === ts.SyntaxKind.ExtendsKeyword) &&
+        !descendants(declaration).some(
+          (node) =>
+            ts.isReturnStatement(node) &&
+            node.expression !== undefined &&
+            ts.findAncestor(node, (each) => ts.isFunctionLike(each))?.kind === ts.SyntaxKind.Constructor,
+        ),
+    )
+  );
+}
+
+/** How many values a spread expands to: a tuple without optional or rest elements, or a `const` array literal of plain elements. */
+function knownLength(expression: ts.Expression, checker: ts.TypeChecker): number | undefined {
+  const list = constArrayLiteral(expression);
+
+  if (ts.isArrayLiteralExpression(list))
+    return list.elements.some((element) => ts.isSpreadElement(element)) ? undefined : list.elements.length;
+  const type = checker.getTypeAtLocation(expression);
+
+  if (!checker.isTupleType(type)) return undefined;
+  const target = (type as ts.TupleTypeReference).target;
+
+  return target.hasRestElement || target.minLength !== target.fixedLength ? undefined : target.fixedLength;
+}
+
+/**
+ * Whether a value handed to a helper may be project code. It is not when it is shown not to be: a literal, a call's
+ * result shown not to be (see `callResultMayBeProject`), a builtin or package value, or a local whose value is one of
+ * those. Array and object literals are project code when an element or property may be; function literals, local
+ * functions and classes when they name any.
+ * `const` aliases, members (`project.svc`, `local.fn`), casts and `new` are followed back to their root. Anything
+ * else, a parameter, `this`, or a name that does not resolve, may be.
+ */
+function mayBeProjectValue(expression: ts.Expression, ctx: Ctx, seen: Set<ts.Node>): boolean {
+  const value = skipValueWrappers(expression);
+
+  // A primitive-typed value (`AlgorithmTypes.RS256` of a string enum, `svc.price(1)`) runs no project code.
+  if (primitiveType(ctx.checker.getTypeAtLocation(value))) return false;
+
+  if (
+    ts.isLiteralExpression(value) ||
+    ts.isNoSubstitutionTemplateLiteral(value) ||
+    ts.isTemplateExpression(value) ||
+    ts.isPrefixUnaryExpression(value) ||
+    ts.isTypeOfExpression(value) ||
+    ts.isVoidExpression(value) ||
+    value.kind === ts.SyntaxKind.TrueKeyword ||
+    value.kind === ts.SyntaxKind.FalseKeyword ||
+    value.kind === ts.SyntaxKind.NullKeyword
+  )
+    return false;
+
+  if (ts.isCallExpression(value) || ts.isTaggedTemplateExpression(value))
+    return callResultMayBeProject(value, ctx, seen);
+
+  if (ts.isAwaitExpression(value))
+    return (
+      !primitiveType(ctx.checker.getTypeAtLocation(value)) && mayBeProjectValue(value.expression, ctx, seen)
+    );
+
+  if (ts.isArrayLiteralExpression(value))
+    return value.elements.some(
+      (element) =>
+        !ts.isOmittedExpression(element) &&
+        mayBeProjectValue(ts.isSpreadElement(element) ? element.expression : element, ctx, seen),
+    );
+
+  // An object literal: what its properties hold. A method or accessor is a function written there.
+  if (ts.isObjectLiteralExpression(value))
+    return value.properties.some((property) =>
+      ts.isPropertyAssignment(property)
+        ? mayBeProjectValue(property.initializer, ctx, seen) ||
+          (ts.isComputedPropertyName(property.name) && mayBeProjectValue(property.name.expression, ctx, seen))
+        : ts.isShorthandPropertyAssignment(property)
+          ? identifierMayBeProject(property.name, ctx, seen)
+          : ts.isSpreadAssignment(property)
+            ? mayBeProjectValue(property.expression, ctx, seen)
+            : namesProjectValue(property, ctx, seen),
+    );
+
+  // `new App()` is project code when the class is; `new Map([['k', svc]])` when anything it is handed is.
+  if (ts.isNewExpression(value))
+    return (
+      mayBeProjectValue(value.expression, ctx, seen) ||
+      (value.arguments ?? []).some((argument) =>
+        mayBeProjectValue(ts.isSpreadElement(argument) ? argument.expression : argument, ctx, seen),
+      )
+    );
+
+  if (ts.isPropertyAccessExpression(value) || ts.isElementAccessExpression(value))
+    return mayBeProjectValue(value.expression, ctx, seen);
+
+  if (ts.isConditionalExpression(value))
+    return mayBeProjectValue(value.whenTrue, ctx, seen) || mayBeProjectValue(value.whenFalse, ctx, seen);
+
+  if (ts.isBinaryExpression(value)) {
+    const operator = value.operatorToken.kind;
+
+    if (PLAIN_OPERATORS.has(operator)) return false;
+
+    if (operator === ts.SyntaxKind.CommaToken) return mayBeProjectValue(value.right, ctx, seen);
+
+    if (FLOWING_OPERATORS.has(operator))
+      return mayBeProjectValue(value.left, ctx, seen) || mayBeProjectValue(value.right, ctx, seen);
+
+    return true;
+  }
+
+  if (ts.isArrowFunction(value) || ts.isFunctionExpression(value) || ts.isClassExpression(value))
+    return namesProjectValue(value, ctx, seen);
+
+  if (ts.isIdentifier(value)) return identifierMayBeProject(value, ctx, seen);
+
+  return true;
+}
+
+/** Whether a type holds only primitives: numbers, strings, booleans, bigints, symbols, `void`, `undefined`, `null`. */
+function primitiveType(type: ts.Type): boolean {
+  const primitive =
+    ts.TypeFlags.NumberLike |
+    ts.TypeFlags.StringLike |
+    ts.TypeFlags.BooleanLike |
+    ts.TypeFlags.BigIntLike |
+    ts.TypeFlags.ESSymbolLike |
+    ts.TypeFlags.Void |
+    ts.TypeFlags.Undefined |
+    ts.TypeFlags.Null;
+
+  return type.isUnion() ? type.types.every(primitiveType) : (type.flags & primitive) !== 0;
+}
+
+/**
+ * Whether what a call returns may be project code. A primitive result is not. Otherwise it depends on what is called:
+ * a project function may return project code; a package or builtin function may only when it is handed any, as an
+ * argument or the receiver (`Object.assign({}, svc)`, `[svc].map(…)`, `Array.from(svcs)`); a local function returns what
+ * its return statements give (a generator, also what it yields), and may when one of them may or cannot be read.
+ * Anything else may.
+ */
+function callResultMayBeProject(
+  call: ts.CallExpression | ts.TaggedTemplateExpression,
+  ctx: Ctx,
+  seen: Set<ts.Node>,
+): boolean {
+  const { checker } = ctx;
+
+  if (primitiveType(checker.getTypeAtLocation(call))) return false;
+  const callee = skipValueWrappers(ts.isCallExpression(call) ? call.expression : call.tag);
+  const handed = ts.isCallExpression(call)
+    ? call.arguments.map((argument) => (ts.isSpreadElement(argument) ? argument.expression : argument))
+    : ts.isTemplateExpression(call.template)
+      ? call.template.templateSpans.map((span) => span.expression)
+      : [];
+  const forwardsProject = () =>
+    handed.some((argument) => mayBeProjectValue(argument, ctx, seen)) ||
+    ((ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee)) &&
+      mayBeProjectValue(callee.expression, ctx, seen));
+  const named = ts.isPropertyAccessExpression(callee)
+    ? callee.name
+    : ts.isElementAccessExpression(callee)
+      ? callee.argumentExpression
+      : callee;
+
+  if (!ts.isIdentifier(named) && !ts.isPrivateIdentifier(named) && !ts.isStringLiteralLike(named))
+    return true;
+  let symbol = checker.getSymbolAtLocation(named);
+
+  try {
+    if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+  } catch {
+    return true;
+  }
+  const declarations = symbol?.declarations ?? [];
+
+  if (declarations.length === 0) return true;
+
+  return declarations.some((declaration) => {
+    const file = declaration.getSourceFile();
+    const fileName = path.resolve(file.fileName);
+
+    if (ctx.projectSet.has(fileName)) return true;
+
+    if (file.isDeclarationFile || fileName.split(path.sep).includes('node_modules')) return forwardsProject();
+    const fn =
+      ts.isVariableDeclaration(declaration) || ts.isPropertyAssignment(declaration)
+        ? declaration.initializer && skipValueWrappers(declaration.initializer)
+        : declaration;
+
+    if (!fn || !isFunctionLike(fn) || !fn.body) return true;
+
+    if (seen.has(fn)) return false;
+    seen.add(fn);
+
+    if (!ts.isBlock(fn.body)) return mayBeProjectValue(fn.body, ctx, seen);
+    // What it returns, and, for a generator, what it yields (`yield svc`, `yield* services`).
+    const values: ts.Expression[] = [];
+    const visit = (node: ts.Node) => {
+      if ((ts.isReturnStatement(node) || ts.isYieldExpression(node)) && node.expression)
+        values.push(node.expression);
+
+      if (!ts.isFunctionLike(node) && !ts.isClassLike(node)) ts.forEachChild(node, visit);
+    };
+
+    ts.forEachChild(fn.body, visit);
+
+    return values.some((each) => mayBeProjectValue(each, ctx, seen));
+  });
+}
+
+/**
+ * Whether a parameter is filled in by the test runner: one of a callback written in a test, suite or hook registration
+ * or a subtest (`test('x', (t) => …)`, `t.test('y', (t) => …)`), or of the function passed by name that is being read
+ * as a test's callback.
+ */
+function runnerSuppliedParameter(declaration: ts.ParameterDeclaration, checker: ts.TypeChecker): boolean {
+  const fn = declaration.parent;
+
+  // A table row (`test.each([svc])('x', (row) => …)`) is the table's, not the runner's (see `tableRows`).
+  if (contextCallback === fn)
+    return contextCallbackIndex !== undefined && fn.parameters[contextCallbackIndex] === declaration;
+
+  if (!isFunction(fn)) return false;
+  const call = fn.parent;
+
+  if (!ts.isCallExpression(call) || !call.arguments.some((argument) => argument === fn)) return false;
+  const callee = skipParens(call.expression);
+
+  if (testRegistration(call) !== undefined || describeRegistration(call) !== undefined) {
+    const index = registrationContextIndex(call);
+
+    return index !== undefined && fn.parameters[index] === declaration;
+  }
+
+  return (
+    runner.hooks.has(runnerExport(callee)?.name ?? '') ||
+    (ts.isPropertyAccessExpression(callee) &&
+      callee.name.text === 'test' &&
+      ts.isIdentifier(callee.expression) &&
+      isTestContext(callee.expression, checker))
+  );
+}
+
+/**
+ * The table a parameter of a table registration's callback takes its rows from (`test.each([svc])`, `it.each`
+ * with a template table, `describe.each`, Vitest's `test.for`): its arguments, or the values in a template table.
+ * Undefined for any other parameter.
+ */
+function tableRows(declaration: ts.ParameterDeclaration): readonly ts.Expression[] | undefined {
+  const fn = declaration.parent;
+  const call = fn.parent;
+
+  if (
+    !isFunction(fn) ||
+    !call ||
+    !ts.isCallExpression(call) ||
+    !call.arguments.some((argument) => argument === fn)
+  )
+    return undefined;
+
+  if (testRegistration(call) === undefined && describeRegistration(call) === undefined) return undefined;
+  const factory = skipParens(call.expression);
+
+  if (ts.isCallExpression(factory)) return factory.arguments;
+
+  if (ts.isTaggedTemplateExpression(factory))
+    return ts.isTemplateExpression(factory.template)
+      ? factory.template.templateSpans.map((span) => span.expression)
+      : [];
+
+  return undefined;
+}
+
+/** Whether a name may stand for project code (see `mayBeProjectValue`). */
+function identifierMayBeProject(identifier: ts.Identifier, ctx: Ctx, seen: Set<ts.Node>): boolean {
+  const { checker } = ctx;
+  const parent = identifier.parent;
+
+  // A primitive-typed name (`hash: string`, a string enum) runs no project code.
+  if (primitiveType(checker.getTypeAtLocation(identifier))) return false;
+  let symbol =
+    ts.isShorthandPropertyAssignment(parent) && parent.name === identifier
+      ? checker.getShorthandAssignmentValueSymbol(parent)
+      : checker.getSymbolAtLocation(identifier);
+
+  if (symbol === undefined) return identifier.text !== 'undefined';
+  const imported = symbol.declarations?.[0];
+
+  try {
+    if (symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+  } catch {
+    return true;
+  }
+  const declarations = symbol.declarations ?? [];
+
+  // An import that does not resolve: of a package when it names one (`node:assert`, `lodash`), which is not project
+  // code; a relative import may be.
+  if (declarations.length === 0) {
+    const from = imported && ts.findAncestor(imported, ts.isImportDeclaration);
+
+    if (from && ts.isStringLiteral(from.moduleSpecifier)) return /^[./]/.test(from.moduleSpecifier.text);
+
+    return identifier.text !== 'undefined';
+  }
+
+  return declarations.some((declaration) => {
+    const file = declaration.getSourceFile();
+    const fileName = path.resolve(file.fileName);
+
+    if (ctx.projectSet.has(fileName)) return true;
+
+    // The standard library or a package: not project code.
+    if (file.isDeclarationFile || fileName.split(path.sep).includes('node_modules')) return false;
+
+    if (seen.has(declaration)) return false;
+    seen.add(declaration);
+
+    return boundValueMayBeProject(declaration) || storedThrough(declaration);
+  });
+
+  /**
+   * Whether a binding of the test files may be given project code after it is bound, whatever it was bound to: a
+   * member written, a method called with some, or escaping (see `storesProjectValue`). Any binding counts, a loop
+   * variable, a parameter, a `catch` binding or a destructured name too; a function written in place is judged by
+   * what it names.
+   */
+  function storedThrough(declaration: ts.Declaration): boolean {
+    const name = ts.getNameOfDeclaration(declaration);
+
+    if (!name || !ts.isIdentifier(name)) return false;
+
+    if (
+      !ts.isVariableDeclaration(declaration) &&
+      !ts.isParameter(declaration) &&
+      !ts.isBindingElement(declaration) &&
+      !ts.isFunctionDeclaration(declaration) &&
+      !ts.isClassDeclaration(declaration)
+    )
+      return false;
+    // A primitive holds nothing. Neither does a row of a table of primitives (`test.each(['a'])('%s', (s) => …)`); a rest
+    // parameter is an array all the same. A function is an object members can be put in too.
+    if (primitiveType(checker.getTypeAtLocation(name))) return false;
+    const rows =
+      ts.isParameter(declaration) && !declaration.dotDotDotToken ? tableRows(declaration) : undefined;
+
+    if (rows?.every((row) => tableOfPrimitives(row, checker))) return false;
+
+    return storesProjectValue(name, ctx, seen);
+  }
+
+  /** Whether what a binding of the test files is bound to may be project code. */
+  function boundValueMayBeProject(declaration: ts.Declaration): boolean {
+    // A property the code adds to it (`plain.n = 1` on a function, which TypeScript records as a declaration of it): a
+    // write followed with the binding itself (see `storedThrough`), not a binding of its own.
+    if (
+      ts.isIdentifier(declaration) ||
+      ts.isPropertyAccessExpression(declaration) ||
+      ts.isElementAccessExpression(declaration) ||
+      ts.isBinaryExpression(declaration)
+    )
+      return false;
+
+    // What the runner hands a test, suite or hook callback (a context, `done`): not project code. How a context is
+    // used is judged by the context rules (see `handsContextToMixedCallback`).
+    if (ts.isParameter(declaration)) {
+      if (runnerSuppliedParameter(declaration, checker)) return false;
+      // A row of a table written in place: project code when anything in the table may be.
+      const rows = tableRows(declaration);
+
+      return rows === undefined || rows.some((row) => mayBeProjectValue(row, ctx, seen));
+    }
+
+    if (ts.isVariableDeclaration(declaration)) {
+      const constant =
+        ts.isVariableDeclarationList(declaration.parent) &&
+        (declaration.parent.flags & ts.NodeFlags.Const) !== 0;
+
+      // `for (const tc of cases)`: an element of what is iterated, which is project code only if that may be.
+      const loop = declaration.parent.parent;
+
+      if (
+        ts.isForOfStatement(loop) &&
+        loop.initializer === declaration.parent &&
+        (constant || neverReassigned(declaration, checker))
+      )
+        return mayBeProjectValue(loop.expression, ctx, seen);
+
+      if (!declaration.initializer || !(constant || neverReassigned(declaration, checker))) return true;
+
+      // What it may be given later is followed for every binding (see `storedThrough`).
+      return mayBeProjectValue(declaration.initializer, ctx, seen);
+    }
+
+    if (ts.isFunctionDeclaration(declaration) || ts.isClassDeclaration(declaration))
+      return namesProjectValue(declaration, ctx, seen);
+
+    return !ts.isEnumDeclaration(declaration);
+  }
+}
+
+/** Whether a table holds only primitives: an array literal of primitive-typed values, or a primitive itself. */
+function tableOfPrimitives(table: ts.Expression, checker: ts.TypeChecker): boolean {
+  const value = skipValueWrappers(table);
+
+  if (ts.isArrayLiteralExpression(value))
+    return value.elements.every(
+      (element) => !ts.isSpreadElement(element) && primitiveType(checker.getTypeAtLocation(element)),
+    );
+
+  return primitiveType(checker.getTypeAtLocation(value));
+}
+
+/**
+ * Whether a local container may be given project code after it is made. Every use of its name counts as one through
+ * which it may (it escapes) except the uses shown safe:
+ * 1. a write of a member of it, one level down, of a value that is not project code (`holder.n = 1`; also by a
+ *    `for…of` loop), and the name itself written again;
+ * 2. a method of it or of a member called with no project code (`holder.push(1)`);
+ * 3. a member read that gives a primitive, or a read of it or a member only as a value (`holder.n + 1`,
+ *    `typeof holder.x`, `if (holder)`);
+ * 4. it handed itself to a call that copies or only reads it (`JSON.stringify`, `String`, `Number`, `Object.keys`,
+ *    `Array.isArray`, `structuredClone`, an assertion), or to a local function whose parameter is shown not to store
+ *    project code in it (see `calleeMayStore`), or put in a literal handed straight to such a call (`new Request(url,
+ *    { body })`, see `literalHandedToLibrary`);
+ * 5. a name in a type.
+ * Anything else (an alias, a return, a literal, a spread, a member that is an object handed on, a call of project code
+ * or of a package) may give it project code that is not followed.
+ */
+function storesProjectValue(
+  name: ts.Identifier,
+  ctx: Ctx,
+  seen: Set<ts.Node>,
+  // The type of the container itself, when `name` is a parameter it is handed to.
+  held?: ts.Type,
+): boolean {
+  const symbol = ctx.checker.getSymbolAtLocation(name);
+
+  if (symbol === undefined) return true;
+
+  // Judged again while it is being judged (through a local function it is named in, or a loop over itself), or the
+  // work spent: not shown to store nothing.
+  if (IN_PROGRESS.has(symbol) || !spendWork()) {
+    provisionalAnswers++;
+
+    return true;
+  }
+  IN_PROGRESS.add(symbol);
+
+  try {
+    return containerUsesStore(name, ctx, seen, held);
+  } finally {
+    IN_PROGRESS.delete(symbol);
+  }
+}
+
+/**
+ * Analyses in progress, shared by every path that may lead back into them (a local function judged pure through a
+ * container it names, judged through a call of the function): one entered again is not shown safe, rather than
+ * followed without end. The analysis is synchronous, so a set for the module is enough.
+ */
+const IN_PROGRESS = new Set<ts.Node | ts.Symbol>();
+
+function containerUsesStore(name: ts.Identifier, ctx: Ctx, seen: Set<ts.Node>, held?: ts.Type): boolean {
+  const { checker } = ctx;
+  const symbol = checker.getSymbolAtLocation(name);
+
+  if (symbol === undefined) return true;
+
+  return identifiersNamed(name.getSourceFile(), name.text).some((node) => {
+    if (node === name || inTypePosition(node)) return false;
+
+    // A shorthand (`{ holder }`) stands for the variable, not the property.
+    if (valueSymbolAt(node, checker) !== symbol) return false;
+    let chain: ts.Node = node;
+    let depth = 0;
+
+    for (;;) {
+      const parent = chain.parent;
+
+      if (valueWrapper(parent)) chain = parent;
+      else if (
+        (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) &&
+        parent.expression === chain
+      ) {
+        chain = parent;
+        depth++;
+      } else break;
+    }
+    const parent = chain.parent;
+    const assignment =
+      ts.isBinaryExpression(parent) &&
+      parent.left === chain &&
+      parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+      parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment;
+    const handed = (call: ts.CallExpression | ts.NewExpression) =>
+      (call.arguments ?? []).some(
+        (argument) =>
+          argument !== chain &&
+          mayBeProjectValue(ts.isSpreadElement(argument) ? argument.expression : argument, ctx, seen),
+      );
+    // The arguments of an assertion but the container, also those of the matchers chained on `expect(…)`.
+    const assertionCallbacks = (call: ts.CallExpression, held: ts.Node = chain) => {
+      const found = call.arguments.filter((argument) => argument !== held);
+      let outer: ts.Node = call;
+
+      while (
+        (ts.isPropertyAccessExpression(outer.parent) && outer.parent.expression === outer) ||
+        (ts.isCallExpression(outer.parent) && outer.parent.expression === outer) ||
+        valueWrapper(outer.parent)
+      ) {
+        outer = outer.parent;
+
+        if (ts.isCallExpression(outer)) found.push(...outer.arguments);
+      }
+
+      return found;
+    };
+    // Whether a value may be a function: written in place, typed callable, or of a type not known.
+    const mayRun = (value: ts.Expression) => {
+      const type = checker.getTypeAtLocation(value);
+
+      return (
+        isFunctionLike(skipValueWrappers(value)) ||
+        (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0 ||
+        type.getCallSignatures().length > 0
+      );
+    };
+    // Whether the result of a call is used as more than a primitive: not dropped (an expression statement), not of a
+    // primitive type, and not read only as a value (`holder.get('a') === 1`, `if (holder.has(k))`).
+    const resultKept = (call: ts.CallExpression) => {
+      let outer: ts.Node = call;
+
+      while (valueWrapper(outer.parent)) outer = outer.parent;
+
+      if (
+        primitiveType(checker.getTypeAtLocation(call)) ||
+        (primitiveUse(outer) && !handedToHasInstance(outer, checker))
+      )
+        return false;
+      const user = outer.parent;
+
+      // Or only read by an assertion (`expect(holder.get(k)).toBe(1)`).
+      return !(
+        ts.isCallExpression(user) &&
+        user.arguments.some((argument) => argument === outer) &&
+        (isExpectCall(user) || isAssertCall(user)) &&
+        !assertionCallbacks(user, outer).some(mayRun)
+      );
+    };
+    const argumentOf = (call: ts.Node): call is ts.CallExpression =>
+      ts.isCallExpression(call) && call.arguments.some((argument) => argument === chain);
+    // Handed to a call that does not keep it: an assertion, a copying call of the standard library, or a local
+    // function whose parameter is shown not to store project code in it.
+    const handedOn = (call: ts.CallExpression) => {
+      if (handed(call)) return true;
+
+      // An assertion only reads it, unless it is also handed a callback that may be run with it
+      // (`expect(holder).toSatisfy((h) => { h.svc = svc; return true; })`).
+      if (isExpectCall(call) || isAssertCall(call) || matcherCall(call))
+        return assertionCallbacks(call).some(mayRun);
+      const callee = skipValueWrappers(call.expression);
+      const kind = calleeKind(ts.isPropertyAccessExpression(callee) ? callee.name : callee, ctx);
+
+      // `Object.assign(holder, { n: 1 })` writes only what it is handed, and gives the container back: kept only when
+      // that is not used.
+      if (
+        call.arguments[0] === chain &&
+        ts.isExpressionStatement(call.parent) &&
+        standardCall(call, 'Object.assign', checker)
+      )
+        return false;
+
+      if (kind === 'external') return !copyingCall(call, checker) || callbackMayKeep(call, chain, ctx, seen);
+
+      if (kind === 'local' || kind === 'impure')
+        return calleeMayStore(call, chain as ts.Expression, ctx, seen);
+
+      return true;
+    };
+
+    if (depth === 0) {
+      // The name itself written again: what it then holds is judged with its binding.
+      if (assignment && (parent as ts.BinaryExpression).operatorToken.kind === ts.SyntaxKind.EqualsToken)
+        return false;
+
+      // Read only as a value (`if (holder)`, `typeof holder`), not handed to a `Symbol.hasInstance` that is not the
+      // standard library's (`holder instanceof Foo`).
+      if (primitiveUse(chain) && !handedToHasInstance(chain, checker)) return false;
+
+      // Called itself: a function or class written here keeps what it is called with only through writes to its name,
+      // which are uses judged here too; any other (`done()`) only when called with nothing that may be project code.
+      if ((ts.isCallExpression(parent) || ts.isNewExpression(parent)) && parent.expression === chain)
+        return (
+          !(ts.isFunctionDeclaration(name.parent) || ts.isClassDeclaration(name.parent)) &&
+          (handed(parent) || (ts.isCallExpression(parent) && resultKept(parent)))
+        );
+
+      // Iterated by a loop binding each element to a name (`for (const tc of cases)`): what is written through
+      // those names is what is written to its elements.
+      if (ts.isForOfStatement(parent) && parent.expression === chain) {
+        const list = parent.initializer;
+        const names = ts.isVariableDeclarationList(list)
+          ? list.declarations.flatMap((declaration) =>
+              ts.isIdentifier(declaration.name)
+                ? [declaration.name]
+                : declaration.name.elements.flatMap((element) =>
+                    !ts.isOmittedExpression(element) && ts.isIdentifier(element.name)
+                      ? [element.name]
+                      : [undefined],
+                  ),
+            )
+          : [undefined];
+
+        return names.some((each) => each === undefined || storesProjectValue(each, ctx, seen));
+      }
+
+      // Handed itself to a call.
+      if (argumentOf(parent)) return handedOn(parent);
+
+      // Spread into a call or a literal, of only primitives (`first(...pair, svc)`).
+      if (ts.isSpreadElement(parent) || ts.isSpreadAssignment(parent))
+        return (
+          !(ts.isCallExpression(parent.parent) || ts.isArrayLiteralExpression(parent.parent)) ||
+          !spreadsPrimitives(checker.getTypeAtLocation(chain), checker)
+        );
+
+      // Put in a literal handed straight to a copying call (`new Request(url, { body })`).
+      if (
+        (ts.isPropertyAssignment(parent) && parent.initializer === chain) ||
+        ts.isShorthandPropertyAssignment(parent) ||
+        ts.isArrayLiteralExpression(parent)
+      )
+        return !literalHandedToLibrary(parent, ctx, seen, held ?? checker.getTypeAtLocation(node), chain);
+
+      return true;
+    }
+
+    // A member written, one level down, with what is not project code.
+    if (assignment) return depth > 1 || mayBeProjectValue((parent as ts.BinaryExpression).right, ctx, seen);
+
+    // `for (holder.svc of [svc])`: each element written to the member (a `for…in` writes keys, strings).
+    if ((ts.isForOfStatement(parent) || ts.isForInStatement(parent)) && parent.initializer === chain)
+      return depth > 1 || (ts.isForOfStatement(parent) && mayBeProjectValue(parent.expression, ctx, seen));
+
+    // A method of it, or of a member, called with nothing that may be project code, whose result is not kept: what it
+    // gives back may be part of the container (`calls.get('a').push(svc)`, `const inner = holder.get(k)`).
+    if (ts.isCallExpression(parent) && parent.expression === chain)
+      return handed(parent) || resultKept(parent);
+
+    // A member handed to a call that does not keep it (`check(holder.n)`), the same as the container.
+    if (argumentOf(parent)) return handedOn(parent);
+
+    // A member read that gives a primitive, or read only as a value.
+    if (
+      primitiveType(checker.getTypeAtLocation(chain)) ||
+      (primitiveUse(chain) && !handedToHasInstance(chain, checker))
+    )
+      return false;
+
+    // A member that is an object, handed on, aliased, spread or put anywhere: it may be shared with the container.
+    return true;
+  });
+}
+
+/** Whether a call is one of the standard library's that copies or only reads its arguments (see `COPYING_CALLS`). */
+function copyingCall(call: ts.CallExpression, checker: ts.TypeChecker): boolean {
+  return [...COPYING_CALLS].some((name) => standardCall(call, name, checker));
+}
+
+/**
+ * Whether a copying call is handed, besides the container, a callback it runs with what it copies (`JSON.stringify`'s
+ * replacer gets every value, the container's members included, and the holder as `this`), which may keep any of it: one
+ * not written in place or naming a local function, one using `this` or `arguments`, or one with a parameter that may
+ * store what it gets (see `storesProjectValue`).
+ */
+function callbackMayKeep(call: ts.CallExpression, container: ts.Node, ctx: Ctx, seen: Set<ts.Node>): boolean {
+  const { checker } = ctx;
+
+  return call.arguments.some((argument) => {
+    if (argument === container || contains(argument, container)) return false;
+    const value = skipValueWrappers(argument);
+    const declaration = ts.isIdentifier(value)
+      ? checker.getSymbolAtLocation(value)?.valueDeclaration
+      : undefined;
+    const fn = isFunctionLike(value)
+      ? value
+      : declaration && ts.isVariableDeclaration(declaration) && declaration.initializer
+        ? skipValueWrappers(declaration.initializer)
+        : declaration;
+
+    if (fn === undefined || !isFunctionLike(fn)) return mayBeCallable(checker.getTypeAtLocation(value));
+
+    if (
+      fn.getSourceFile().isDeclarationFile ||
+      ctx.projectSet.has(path.resolve(fn.getSourceFile().fileName)) ||
+      readsArguments(fn) ||
+      (!ts.isArrowFunction(fn) && descendants(fn).some((node) => node.kind === ts.SyntaxKind.ThisKeyword))
+    )
+      return true;
+
+    // What it gives back is only copied by the call (`(key, value) => value`); any other use is judged as a container's.
+    const onlyGivenBack = (name: ts.Identifier) => {
+      const symbol = checker.getSymbolAtLocation(name);
+
+      return identifiersNamed(name.getSourceFile(), name.text).every((node) => {
+        if (node === name || !contains(fn, node) || checker.getSymbolAtLocation(node) !== symbol) return true;
+        let use: ts.Node = node;
+
+        while (
+          valueWrapper(use.parent) ||
+          (ts.isConditionalExpression(use.parent) && use.parent.condition !== use)
+        )
+          use = use.parent;
+
+        return (
+          (use.parent === fn && ts.isArrowFunction(fn) && fn.body === use) ||
+          (ts.isReturnStatement(use.parent) && findFunction(use.parent) === fn) ||
+          (primitiveUse(node) && !handedToHasInstance(node, checker))
+        );
+      });
+    };
+
+    return fn.parameters.some(
+      (parameter) =>
+        parameter.dotDotDotToken !== undefined ||
+        !ts.isIdentifier(parameter.name) ||
+        (!onlyGivenBack(parameter.name) && storesProjectValue(parameter.name, ctx, seen)),
+    );
+  });
+}
+
+/** The function a node is directly in. */
+function findFunction(node: ts.Node): ts.Node | undefined {
+  return ts.findAncestor(
+    node.parent,
+    (ancestor) => isFunctionLike(ancestor) || ts.isConstructorDeclaration(ancestor),
+  );
+}
+
+/** Whether a call is of a given function of the standard library (`JSON.stringify`), not of one named alike. */
+function standardCall(call: ts.CallExpression, name: string, checker: ts.TypeChecker): boolean {
+  const callee = skipValueWrappers(call.expression);
+  const qualified =
+    ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression)
+      ? `${callee.expression.text}.${callee.name.text}`
+      : ts.isIdentifier(callee)
+        ? callee.text
+        : undefined;
+
+  if (qualified !== name) return false;
+  const declarations = checker.getSymbolAtLocation(
+    ts.isPropertyAccessExpression(callee) ? callee.name : callee,
+  )?.declarations;
+
+  return declarations !== undefined && declarations.length > 0 && declarations.every(defaultLibrary);
+}
+
+/** Whether a value of a type may be a function: one with call signatures, or of a type not known. */
+function mayBeCallable(type: ts.Type): boolean {
+  if (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter)) return true;
+
+  if (type.isUnionOrIntersection()) return type.types.some(mayBeCallable);
+
+  return type.getCallSignatures().length > 0;
+}
+
+/** Whether spreading a value of a type gives only primitives (`...[1, 2]`, a `number[]`). */
+function spreadsPrimitives(type: ts.Type, checker: ts.TypeChecker): boolean {
+  if (!checker.isArrayType(type) && !checker.isTupleType(type)) return false;
+  const element = checker.getIndexTypeOfType(type, ts.IndexKind.Number);
+
+  return element !== undefined && primitiveType(element);
+}
+
+/**
+ * Whether the literal holding a node (the outermost of nested object and array literals) is an argument of a call or
+ * `new` of the standard library or a package, handed no project code otherwise, and holds nothing that call may run
+ * with the container in reach (see `inertLiteral`).
+ */
+function literalHandedToLibrary(
+  node: ts.Node,
+  ctx: Ctx,
+  seen: Set<ts.Node>,
+  held: ts.Type | undefined,
+  // The container itself, where it sits in the literal.
+  container: ts.Node,
+): boolean {
+  let literal: ts.Node = node;
+
+  while (
+    ts.isPropertyAssignment(literal) ||
+    ts.isShorthandPropertyAssignment(literal) ||
+    ts.isObjectLiteralExpression(literal) ||
+    ts.isArrayLiteralExpression(literal) ||
+    valueWrapper(literal)
+  ) {
+    const parent = literal.parent;
+
+    if (
+      !(
+        ts.isPropertyAssignment(parent) ||
+        ts.isShorthandPropertyAssignment(parent) ||
+        ts.isObjectLiteralExpression(parent) ||
+        ts.isArrayLiteralExpression(parent) ||
+        valueWrapper(parent)
+      )
+    )
+      break;
+    literal = parent;
+  }
+  const call = literal.parent;
+
+  if (
+    !call ||
+    !(ts.isCallExpression(call) || ts.isNewExpression(call)) ||
+    !(call.arguments ?? []).some((argument) => argument === literal)
+  )
+    return false;
+  const callee = skipValueWrappers(call.expression);
+  const name = ts.isPropertyAccessExpression(callee) ? callee.name : callee;
+  const qualified =
+    ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression)
+      ? `${callee.expression.text}.${callee.name.text}`
+      : ts.isIdentifier(callee)
+        ? callee.text
+        : undefined;
+  const index = [...(call.arguments ?? [])].findIndex((argument) => argument === literal);
+
+  // Only functions of the standard library known to read what they are given and keep none of it: a collection, a
+  // promise, a mutator or a package may keep it, and what is written through it later is not followed.
+  if (
+    qualified === undefined ||
+    calleeKind(name, ctx) !== 'external' ||
+    !(ts.isCallExpression(call)
+      ? COPYING_CALLS.has(qualified)
+      : COPYING_CONSTRUCTORS.get(qualified) === index)
+  )
+    return false;
+
+  // A body a request or response is given as a stream is kept; any other body is copied.
+  if (ts.isNewExpression(call) && (qualified === 'Request' || qualified === 'Response')) {
+    const property =
+      node.parent && ts.isObjectLiteralExpression(node.parent) && node.parent.parent === call
+        ? node
+        : undefined;
+    const key =
+      property && (ts.isPropertyAssignment(property) || ts.isShorthandPropertyAssignment(property))
+        ? property.name.getText()
+        : undefined;
+
+    if (key !== 'body' && key !== 'headers' && key !== 'method') return false;
+
+    if (key === 'body' && (held === undefined || mayBeStream(held))) return false;
+  }
+
+  return (
+    inertLiteral(literal, container, ctx) &&
+    (call.arguments ?? []).every(
+      (argument) => argument === literal || !mayBeProjectValue(argument, ctx, seen),
+    ) &&
+    !(ts.isCallExpression(call) && callbackMayKeep(call, literal, ctx, seen))
+  );
+}
+
+/**
+ * Whether a literal holding a container holds nothing a call it is handed to may run with the container in reach
+ * (`JSON.stringify({ holder, toJSON() { this.holder.svc = svc; } })`): only plain properties with a name written out
+ * and elements, each the container, a nested literal of the same kind, or a value that may not be a function. A
+ * method, an accessor, a computed name or a spread may be anything.
+ */
+function inertLiteral(literal: ts.Node, container: ts.Node, ctx: Ctx): boolean {
+  const value = (expression: ts.Expression): boolean => {
+    const inner = skipValueWrappers(expression);
+
+    if (
+      contains(inner, container) &&
+      !ts.isObjectLiteralExpression(inner) &&
+      !ts.isArrayLiteralExpression(inner)
+    )
+      return true;
+
+    if (ts.isObjectLiteralExpression(inner) || ts.isArrayLiteralExpression(inner))
+      return inertLiteral(inner, container, ctx);
+
+    // Only a function in it is run with the literal as `this` (`toJSON`), the container in reach; another value,
+    // project code or not, is run on itself and gets nothing of the literal.
+    return (
+      !isFunctionLike(inner) &&
+      !ts.isClassExpression(inner) &&
+      !mayBeCallable(ctx.checker.getTypeAtLocation(inner))
+    );
+  };
+  const inner = skipValueWrappers(literal as ts.Expression);
+
+  if (ts.isArrayLiteralExpression(inner))
+    return inner.elements.every(
+      (element) => ts.isOmittedExpression(element) || (!ts.isSpreadElement(element) && value(element)),
+    );
+
+  if (!ts.isObjectLiteralExpression(inner)) return false;
+
+  return inner.properties.every((property) => {
+    if (ts.isShorthandPropertyAssignment(property))
+      return !property.objectAssignmentInitializer && value(property.name);
+
+    return (
+      ts.isPropertyAssignment(property) &&
+      !ts.isComputedPropertyName(property.name) &&
+      value(property.initializer)
+    );
+  });
+}
+
+/** Calls of the standard library that read the values they are given and keep none of them. */
+const COPYING_CALLS = new Set([
+  'JSON.stringify',
+  'String',
+  'Number',
+  'Object.keys',
+  'structuredClone',
+  'Array.isArray',
+]);
+/** Constructors of the standard library that copy the init they are given, with the argument it is at. */
+const COPYING_CONSTRUCTORS = new Map([
+  ['Request', 1],
+  ['Response', 1],
+  ['Headers', 0],
+  ['URL', 0],
+  ['URLSearchParams', 0],
+]);
+
+/** Whether a value may be a stream (kept by a request or response it is the body of): any type not shown otherwise. */
+function mayBeStream(type: ts.Type): boolean {
+  if (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return true;
+
+  if (type.isUnion()) return type.types.some(mayBeStream);
+
+  return /Stream/.test(type.getSymbol()?.getName() ?? '');
+}
+
+/** Methods of the standard library's arrays, strings, maps and sets that never change the value they are called on. */
+const READ_ONLY_METHODS = new Map([
+  [
+    'Array',
+    [
+      'at',
+      'concat',
+      'entries',
+      'every',
+      'filter',
+      'find',
+      'findIndex',
+      'findLast',
+      'findLastIndex',
+      'flat',
+      'flatMap',
+      'forEach',
+      'includes',
+      'indexOf',
+      'join',
+      'keys',
+      'lastIndexOf',
+      'map',
+      'reduce',
+      'reduceRight',
+      'slice',
+      'some',
+      'toLocaleString',
+      'toReversed',
+      'toSorted',
+      'toSpliced',
+      'toString',
+      'values',
+      'with',
+    ],
+  ],
+  ['String', ['at', 'charAt', 'endsWith', 'includes', 'indexOf', 'slice', 'split', 'startsWith', 'trim']],
+  ['Map', ['entries', 'forEach', 'get', 'has', 'keys', 'values']],
+  ['Set', ['entries', 'forEach', 'has', 'keys', 'values']],
+]);
+
+/**
+ * Whether an argument of a collection method may be a callback given the collection itself (the third parameter of
+ * `forEach`, `map` or `filter`): any function but one written in place with fewer parameters, no rest and no
+ * `arguments`.
+ */
+function callbackMayGetReceiver(
+  argument: ts.Expression,
+  checker: ts.TypeChecker,
+  // Whether the method takes a callback, so that a value of a type not known may be one.
+  takesCallback: boolean,
+): boolean {
+  const value = skipValueWrappers(argument);
+
+  if (isFunctionLike(value))
+    return (
+      value.parameters.length >= 3 ||
+      value.parameters.some((each) => each.dotDotDotToken) ||
+      readsArguments(value)
+    );
+  const type = checker.getTypeAtLocation(value);
+
+  return (
+    (takesCallback && (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) ||
+    type.getCallSignatures().length > 0
+  );
+}
+
+/** The methods of `READ_ONLY_METHODS` that call a callback they are handed. */
+const CALLBACK_METHODS = new Set([
+  'every',
+  'filter',
+  'find',
+  'findIndex',
+  'findLast',
+  'findLastIndex',
+  'flatMap',
+  'forEach',
+  'map',
+  'reduce',
+  'reduceRight',
+  'some',
+]);
+
+/**
+ * Whether a member called is one of `READ_ONLY_METHODS`, declared by TypeScript's own library on that collection (or
+ * its read-only form), not a method of the same name of another value.
+ */
+function readOnlyCollectionMethod(member: ts.PropertyAccessExpression, checker: ts.TypeChecker): boolean {
+  const declarations = checker.getSymbolAtLocation(member.name)?.declarations ?? [];
+
+  return (
+    declarations.length > 0 &&
+    declarations.every((declaration) => {
+      const owner = declaration.parent;
+
+      if (!defaultLibrary(declaration) || !ts.isInterfaceDeclaration(owner)) return false;
+      const collection = owner.name.text.replace(/^Readonly/, '');
+
+      return READ_ONLY_METHODS.get(collection)?.includes(member.name.text) === true;
+    })
+  );
+}
+
+/**
+ * Whether a call a container is handed to may put project code in it: a call of project code, or of a local function
+ * whose parameter does (see `storesProjectValue`).
+ */
+function calleeMayStore(
+  call: ts.CallExpression,
+  argument: ts.Expression,
+  ctx: Ctx,
+  seen: Set<ts.Node>,
+): boolean {
+  const { checker } = ctx;
+  const value = skipValueWrappers(call.expression);
+  const named = ts.isPropertyAccessExpression(value)
+    ? value.name
+    : ts.isIdentifier(value)
+      ? value
+      : undefined;
+
+  if (named === undefined) return true;
+  let symbol = checker.getSymbolAtLocation(named);
+
+  try {
+    if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+  } catch {
+    return true;
+  }
+  const declarations = symbol?.declarations ?? [];
+
+  if (declarations.length === 0) return false;
+
+  return declarations.some((declaration) => {
+    const file = declaration.getSourceFile();
+    const fileName = path.resolve(file.fileName);
+
+    if (ctx.projectSet.has(fileName)) return true;
+
+    if (file.isDeclarationFile || fileName.split(path.sep).includes('node_modules')) return false;
+    const fn =
+      ts.isVariableDeclaration(declaration) && declaration.initializer
+        ? skipValueWrappers(declaration.initializer)
+        : declaration;
+
+    // One reading its `arguments` (`arguments[0].svc = svc`) may write to whatever it is handed.
+    if (!isFunctionLike(fn) || readsArguments(fn)) return true;
+    // A local function: what it does with the parameter it gets the container in, judged the same way. A rest or
+    // destructured parameter, or none (`arguments`), may do anything.
+    // Where it lands at run time, past spreads of known length (`fill(...[0, 0] as const, holder)`); after one of
+    // unknown length, which parameter gets it is not known.
+    let index: number | undefined = 0;
+
+    for (const each of call.arguments) {
+      if (each === argument) break;
+      const length = ts.isSpreadElement(each) ? knownLength(each.expression, ctx.checker) : 1;
+
+      if (length === undefined) {
+        index = undefined;
+        break;
+      }
+      index += length;
+    }
+
+    if (index === undefined) return true;
+    const parameter = fn.parameters[index];
+
+    if (parameter === undefined || parameter.dotDotDotToken || !ts.isIdentifier(parameter.name)) return true;
+
+    if (seen.has(parameter)) return false;
+    seen.add(parameter);
+
+    return storesProjectValue(parameter.name, ctx, seen, ctx.checker.getTypeAtLocation(argument));
+  });
+}
+
+/**
+ * Whether a literal, function or class names project code: any name in it, in a value position and declared outside
+ * it, that may stand for project code. Property names and types are not values.
+ */
+function namesProjectValue(node: ts.Node, ctx: Ctx, seen: Set<ts.Node>): boolean {
+  const { checker } = ctx;
+
+  return descendants(node).some((each) => {
+    if (!ts.isIdentifier(each) || each.text === 'arguments' || inTypePosition(each)) return false;
+    const parent = each.parent;
+
+    if (
+      (ts.isPropertyAccessExpression(parent) && parent.name === each) ||
+      ((ts.isPropertyAssignment(parent) ||
+        ts.isMethodDeclaration(parent) ||
+        ts.isPropertyDeclaration(parent) ||
+        ts.isGetAccessorDeclaration(parent) ||
+        ts.isSetAccessorDeclaration(parent) ||
+        ts.isPropertySignature(parent) ||
+        ts.isJsxAttribute(parent)) &&
+        parent.name === each) ||
+      (ts.isLabeledStatement(parent) && parent.label === each) ||
+      (ts.isBreakOrContinueStatement(parent) && parent.label === each) ||
+      // `{ a: x }` in a binding pattern: the property name is not a value.
+      (ts.isBindingElement(parent) && parent.propertyName === each) ||
+      ts.isQualifiedName(parent)
+    )
+      return false;
+    const symbol =
+      ts.isShorthandPropertyAssignment(parent) && parent.name === each
+        ? checker.getShorthandAssignmentValueSymbol(parent)
+        : checker.getSymbolAtLocation(each);
+
+    // Declared inside it: its own parameters, locals and members.
+    if (
+      symbol?.declarations?.length &&
+      symbol.declarations.every((declaration) => contains(node, declaration))
+    )
+      return false;
+
+    return identifierMayBeProject(each, ctx, seen);
+  });
+}
+
+/**
+ * Whether a call may hand a test context to a local function that can receive one and also receives something else,
+ * or uses it in ways not followed (see `contextReach`, `contextEscapes`): its first argument is not plainly a value,
+ * so the call may come from a test with a real context, where the function's assertions are not counted. Decided
+ * from the file's structure alone, never from which test is being read, so it does not depend on the order tests are
+ * analysed in.
  */
 function handsContextToMixedCallback(node: Invocation, body: ts.Node, checker: ts.TypeChecker): boolean {
   const fn = body.parent;
@@ -10748,14 +14942,120 @@ function handsContextToMixedCallback(node: Invocation, body: ts.Node, checker: t
   if (!ts.isCallExpression(node) || !fn || !isFunctionLike(fn)) return false;
   const reach = contextReach(fn.getSourceFile(), checker);
 
-  if (!reach.contextual.has(fn)) return false;
+  // Only a function that can really receive a context: one passed by name to the runner, reached from one with a
+  // test's context, or handed a value derived from a context that is not traced (`let c; c = t; check(c)`). An
+  // ordinary helper (`check(x) { expect(x).toBe(2) }`) is judged as any other call.
+  if (!reach.contextual.has(fn) || !(reach.real.has(fn) || reach.unknownContext.has(fn))) return false;
 
-  // A function reading `arguments` uses what it is handed in ways no context is traced through.
-  if (!reach.unknown.has(fn) && !(reach.real.has(fn) && reach.fake.has(fn)) && !readsArguments(fn))
+  // Reached also with something else or with an untraced context, or using its context in ways no context is traced
+  // through (handing it to a call, storing it, `arguments`, a rest parameter).
+  if (
+    !reach.unknown.has(fn) &&
+    !reach.fake.has(fn) &&
+    !reach.unknownContext.has(fn) &&
+    !contextEscapes(fn as ts.SignatureDeclaration, checker)
+  )
     return false;
 
-  // Opaque unless what the call hands it is plainly not a context (a literal, an object written there).
-  return traceArgument(node.arguments[0], checker) !== 'value';
+  // Opaque only when what the call hands it may be a context: a parameter, or an untraced value derived from one
+  // (`let c; c = t`). A literal, an object written there or an ordinary value (`svc.price(1)`) is not.
+  const traced = traceArgument(node.arguments[0], checker);
+
+  if (traced === 'value') return false;
+
+  if (traced !== 'unknown') return true;
+
+  return derivedParameters(node.arguments[0] as ts.Expression, checker).some((parameter) => {
+    const owner = parameter.parent;
+
+    return (
+      isFunctionLike(owner) &&
+      owner.parameters[0] === parameter &&
+      (reach.real.has(owner) || reach.unknownContext.has(owner) || isContextParameter(parameter, checker, 0))
+    );
+  });
+}
+
+const assignedValuesCache = new WeakMap<ts.SourceFile, Map<ts.Symbol, ts.Expression[]>>();
+
+/**
+ * What each variable of a file is assigned anywhere (`x = …`, `x += …`, and the whole value of a destructuring
+ * assignment it is a target of), for following an untraced value back to the parameters it may come from.
+ */
+function assignedValuesOf(source: ts.SourceFile, checker: ts.TypeChecker): Map<ts.Symbol, ts.Expression[]> {
+  const cached = assignedValuesCache.get(source);
+
+  if (cached) return cached;
+  const values = new Map<ts.Symbol, ts.Expression[]>();
+  const add = (symbol: ts.Symbol | undefined, value: ts.Expression) => {
+    if (symbol) values.set(symbol, [...(values.get(symbol) ?? []), value]);
+  };
+
+  for (const node of descendants(source)) {
+    if (
+      !ts.isBinaryExpression(node) ||
+      node.operatorToken.kind < ts.SyntaxKind.FirstAssignment ||
+      node.operatorToken.kind > ts.SyntaxKind.LastAssignment
+    )
+      continue;
+    const target = skipValueWrappers(node.left);
+
+    if (ts.isIdentifier(target)) add(checker.getSymbolAtLocation(target), node.right);
+    else if (ts.isObjectLiteralExpression(target) || ts.isArrayLiteralExpression(target))
+      for (const item of descendants(target))
+        add(
+          ts.isShorthandPropertyAssignment(item)
+            ? checker.getShorthandAssignmentValueSymbol(item)
+            : ts.isIdentifier(item)
+              ? checker.getSymbolAtLocation(item)
+              : undefined,
+          node.right,
+        );
+  }
+  assignedValuesCache.set(source, values);
+
+  return values;
+}
+
+/**
+ * The parameters an expression may derive from, through the variables it reads, their initializers and everything
+ * they are assigned anywhere in the file (cycles end).
+ */
+function derivedParameters(
+  expression: ts.Node,
+  checker: ts.TypeChecker,
+  seen = new Set<ts.Symbol>(),
+): ts.ParameterDeclaration[] {
+  const found: ts.ParameterDeclaration[] = [];
+  const assigned = assignedValuesOf(expression.getSourceFile(), checker);
+
+  for (const node of [expression, ...descendants(expression)]) {
+    const symbol =
+      node.parent && ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
+        ? checker.getShorthandAssignmentValueSymbol(node.parent)
+        : ts.isIdentifier(node)
+          ? checker.getSymbolAtLocation(node)
+          : undefined;
+
+    if (!symbol || seen.has(symbol)) continue;
+    seen.add(symbol);
+    const declaration = symbol.valueDeclaration;
+
+    if (declaration && ts.isParameter(declaration)) found.push(declaration);
+    let holder: ts.Node | undefined = declaration;
+
+    while (holder && ts.isBindingElement(holder)) holder = holder.parent.parent;
+
+    // A member destructured from a parameter (`({ assert }) => check(assert)`) derives from that parameter.
+    if (holder && holder !== declaration && ts.isParameter(holder)) found.push(holder);
+
+    if (holder && ts.isVariableDeclaration(holder) && holder.initializer)
+      found.push(...derivedParameters(holder.initializer, checker, seen));
+
+    for (const value of assigned.get(symbol) ?? []) found.push(...derivedParameters(value, checker, seen));
+  }
+
+  return found;
 }
 
 /**
@@ -10779,12 +15079,14 @@ function traceArgument(
 
     if (declaration && ts.isParameter(declaration)) return declaration;
 
+    // A `const`, or a `let` or `var` never assigned again (`let context = t`), stands for its initializer.
     if (
       declaration &&
       ts.isVariableDeclaration(declaration) &&
       ts.isIdentifier(declaration.name) &&
-      (ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) !== 0 &&
-      declaration.initializer
+      declaration.initializer &&
+      ((ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) !== 0 ||
+        neverReassigned(declaration, checker))
     )
       return traceArgument(declaration.initializer, checker, depth + 1);
 
@@ -10859,7 +15161,11 @@ function primitiveUse(node: ts.Node): boolean {
   if (ts.isPrefixUnaryExpression(parent) || ts.isTypeOfExpression(parent) || ts.isVoidExpression(parent))
     return true;
 
-  if (ts.isTemplateSpan(parent) || ts.isExpressionStatement(parent)) return true;
+  // A substitution of a template is turned into a string, but one of a tagged template is handed to the tag as it is
+  // (`` fill`${holder}` ``).
+  if (ts.isTemplateSpan(parent)) return !ts.isTaggedTemplateExpression(parent.parent.parent);
+
+  if (ts.isExpressionStatement(parent)) return true;
 
   if (
     (ts.isIfStatement(parent) || ts.isWhileStatement(parent) || ts.isDoStatement(parent)) &&
@@ -10898,20 +15204,64 @@ function unrelatedFirstParameter(fn: ts.SignatureDeclaration, checker: ts.TypeCh
   });
 }
 
+/**
+ * Whether a node reads a function's `arguments`: the name used as a value, not a property name, a key
+ * (`{ arguments: [] }`, `const { arguments: args } = …`), a member name or a type.
+ */
+function argumentsReference(node: ts.Node): boolean {
+  if (!ts.isIdentifier(node) || node.text !== 'arguments' || inTypePosition(node)) return false;
+  const parent = node.parent;
+
+  return !(
+    ((ts.isPropertyAccessExpression(parent) ||
+      ts.isPropertyAssignment(parent) ||
+      ts.isMethodDeclaration(parent) ||
+      ts.isPropertyDeclaration(parent) ||
+      ts.isPropertySignature(parent) ||
+      ts.isGetAccessorDeclaration(parent) ||
+      ts.isSetAccessorDeclaration(parent)) &&
+      parent.name === node) ||
+    (ts.isBindingElement(parent) && parent.propertyName === node) ||
+    ts.isQualifiedName(parent) ||
+    ((ts.isLabeledStatement(parent) || ts.isBreakOrContinueStatement(parent)) && parent.label === node)
+  );
+}
+
 /** Whether a function's body reads `arguments` (also in an arrow function inside it, which shares it). */
 function readsArguments(fn: ts.Node): boolean {
+  // An arrow has no `arguments` of its own: one in it is an outer function's, not what the arrow is called with.
+  if (ts.isArrowFunction(fn)) return false;
   const body = (fn as ts.FunctionLikeDeclaration).body;
+  let found = false;
+  // Arrows share the function's `arguments`; a nested function, method, accessor or constructor has its own.
+  const visit = (node: ts.Node): void => {
+    if (found) return;
 
-  return (
-    body !== undefined &&
-    descendants(body).some(
-      (node) =>
-        ts.isIdentifier(node) &&
-        node.text === 'arguments' &&
-        !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node) &&
-        !(ts.isPropertyAssignment(node.parent) && node.parent.name === node),
+    if (
+      ts.isFunctionDeclaration(node) ||
+      ts.isFunctionExpression(node) ||
+      ts.isMethodDeclaration(node) ||
+      ts.isGetAccessorDeclaration(node) ||
+      ts.isSetAccessorDeclaration(node) ||
+      ts.isConstructorDeclaration(node) ||
+      ts.isClassStaticBlockDeclaration(node)
     )
-  );
+      return;
+
+    if (argumentsReference(node)) {
+      found = true;
+
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+
+  // Parameter defaults run with the function's `arguments` too (`function check(o = arguments[1])`, also in a pattern).
+  for (const parameter of (fn as ts.FunctionLikeDeclaration).parameters ?? []) visit(parameter);
+
+  if (body !== undefined) visit(body);
+
+  return found;
 }
 
 interface ContextReach {
@@ -10921,6 +15271,12 @@ interface ContextReach {
   fake: Set<ts.Node>;
   /** Local functions whose first parameter can receive a value not traced (a `let`, a member, a call's result). */
   unknown: Set<ts.Node>;
+  /**
+   * Of those, the functions whose untraced value may be a real context: it is derived from the context parameter of a
+   * test or hook callback (`let c; c = t; check(c)`, `check(t.x)`, `check(wrap(t))`), or from the first parameter of a
+   * function that can receive one.
+   */
+  unknownContext: Set<ts.Node>;
   /**
    * Local functions that use their first parameter as a context may be used: they read a member of it
    * (`t.assert.equal`, `t.mock.fn`, `t.test`), or hand it to one that does. Only for these does what they receive
@@ -10945,8 +15301,27 @@ function contextReach(source: ts.SourceFile, checker: ts.TypeChecker): ContextRe
 
   if (cached && cached.runner === runner) return cached.reach;
 
-  if (computingReach.has(source))
-    return { real: new Set(), fake: new Set(), unknown: new Set(), contextual: new Set() };
+  // A runner that hands its callbacks no context (Jest's `done`) has none to follow.
+  if (!runner.testContext)
+    return {
+      real: new Set(),
+      fake: new Set(),
+      unknown: new Set(),
+      unknownContext: new Set(),
+      contextual: new Set(),
+    };
+
+  if (computingReach.has(source)) {
+    provisionalAnswers++;
+
+    return {
+      real: new Set(),
+      fake: new Set(),
+      unknown: new Set(),
+      unknownContext: new Set(),
+      contextual: new Set(),
+    };
+  }
   computingReach.add(source);
 
   try {
@@ -10971,8 +15346,18 @@ function contextReach(source: ts.SourceFile, checker: ts.TypeChecker): ContextRe
     const real = new Set<ts.Node>(callbacks);
     const fake = new Set<ts.Node>();
     const unknown = new Set<ts.Node>();
+    const unknownContext = new Set<ts.Node>();
     /** `from` hands its first parameter to `to`. */
     const forwards: [ts.Node, ts.Node][] = [];
+    /** `from` hands `to` an untraced value derived from its first parameter (`wrap(t) { check(t.x) }`). */
+    const derivedForwards: [ts.Node, ts.Node][] = [];
+    const derivedFrom = (expression: ts.Node) => derivedParameters(expression, checker);
+    /** Whether a parameter is the context of an inline test, hook or subtest callback (not one passed by name). */
+    const inlineContext = (parameter: ts.ParameterDeclaration): boolean => {
+      const owner = parameter.parent;
+
+      return isFunction(owner) && !named.has(owner) && isContextParameter(parameter, checker, 0);
+    };
     /** Where a value handed first to a function comes from: a local function's first parameter, a real context, or neither. */
     const origin = (
       argument: ts.Expression | undefined,
@@ -10985,9 +15370,14 @@ function contextReach(source: ts.SourceFile, checker: ts.TypeChecker): ContextRe
       if (traced === 'unknown' || depth > 20) return 'unknown';
       const owner = traced.parent;
 
+      if (!isFunctionLike(owner)) return 'unknown';
+
+      // The context of an inline registration callback, at the position it takes it (`(row, ctx) => …` with `test.for`).
+      if (isFunction(owner) && !named.has(owner) && isContextParameter(traced, checker, 0)) return 'real';
+
       // A parameter other than a function's first, or of a function static analysis does not follow (a `forEach`
-      // callback's row): not known.
-      if (!isFunctionLike(owner) || owner.parameters[0] !== traced) return 'unknown';
+      // callback's row, a table row): not known.
+      if (owner.parameters[0] !== traced) return 'unknown';
 
       if (callbacks.has(owner) || named.has(owner)) return owner;
 
@@ -10996,14 +15386,6 @@ function contextReach(source: ts.SourceFile, checker: ts.TypeChecker): ContextRe
 
       if (!ts.isCallExpression(call) || !call.arguments.includes(owner)) return 'unknown';
       const callee = skipParens(call.expression);
-
-      // A registration of the runner first: `nt.test(…)` with `nt` its namespace or default import registers a test.
-      if (
-        testRegistration(call) !== undefined ||
-        describeRegistration(call) !== undefined ||
-        runner.hooks.has(runnerExport(callee)?.name ?? '')
-      )
-        return 'real';
 
       // `t.test('child', (child) => …)` on a context: the child's context comes from wherever `t` does.
       if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'test') {
@@ -11036,8 +15418,23 @@ function contextReach(source: ts.SourceFile, checker: ts.TypeChecker): ContextRe
 
         if (from === 'real') real.add(fn);
         else if (from === 'fake') fake.add(fn);
-        else if (from === 'unknown') unknown.add(fn);
-        else forwards.push([from, fn]);
+        else if (from === 'unknown') {
+          unknown.add(fn);
+
+          // Untraced, but derived from a context (`let c; c = t; check(c)`): it may be a real one. An ordinary value
+          // (`check(svc.price(1))`, an import, a `let` that never touches a context) is not.
+          for (const parameter of derivedFrom(parent.arguments[0] ?? parent)) {
+            const owner = parameter.parent;
+
+            if (inlineContext(parameter)) unknownContext.add(fn);
+            else if (
+              isFunctionLike(owner) &&
+              owner.parameters[0] === parameter &&
+              (named.has(owner) || callbacks.has(owner))
+            )
+              derivedForwards.push([owner, fn]);
+          }
+        } else forwards.push([from, fn]);
       } else if (
         ts.isCallExpression(parent) &&
         parent.arguments.some((argument) => skipParens(argument) === node)
@@ -11054,7 +15451,14 @@ function contextReach(source: ts.SourceFile, checker: ts.TypeChecker): ContextRe
       } else fake.add(fn);
     }
 
-    for (let changed = true; changed; ) {
+    // Each round adds to a set or ends: the sets only grow, so the loop ends; the cap guards it all the same.
+    let capped = false;
+
+    for (let changed = true, rounds = 0; changed; rounds++) {
+      if (rounds > iterationLimit) {
+        capped = true;
+        break;
+      }
       changed = false;
 
       for (const [from, to] of forwards) {
@@ -11072,7 +15476,19 @@ function contextReach(source: ts.SourceFile, checker: ts.TypeChecker): ContextRe
           unknown.add(to);
           changed = true;
         }
+
+        if (unknownContext.has(from) && !unknownContext.has(to)) {
+          unknownContext.add(to);
+          changed = true;
+        }
       }
+
+      // An untraced value derived from the first parameter of a function that can receive a context may be one.
+      for (const [from, to] of derivedForwards)
+        if ((real.has(from) || unknownContext.has(from)) && !unknownContext.has(to)) {
+          unknownContext.add(to);
+          changed = true;
+        }
     }
     // Functions reading a member of their first parameter, and those handing it to one (a fixpoint the other way).
     const contextual = new Set<ts.Node>();
@@ -11080,7 +15496,11 @@ function contextReach(source: ts.SourceFile, checker: ts.TypeChecker): ContextRe
     for (const fn of new Set<ts.Node>([...named, ...callbacks]))
       if (!unrelatedFirstParameter(fn as ts.SignatureDeclaration, checker)) contextual.add(fn);
 
-    for (let changed = true; changed; ) {
+    for (let changed = true, rounds = 0; changed; rounds++) {
+      if (rounds > iterationLimit) {
+        capped = true;
+        break;
+      }
       changed = false;
 
       for (const [from, to] of forwards)
@@ -11089,13 +15509,89 @@ function contextReach(source: ts.SourceFile, checker: ts.TypeChecker): ContextRe
           changed = true;
         }
     }
-    const reach = { real, fake, unknown, contextual };
+
+    // Stopped at the cap: nothing is known of any function, so every one may receive an untraced context and none is
+    // read as a context.
+    if (capped) {
+      iterationCapHit('context reach');
+
+      for (const fn of new Set<ts.Node>([...named, ...callbacks])) {
+        unknown.add(fn);
+        unknownContext.add(fn);
+        contextual.add(fn);
+      }
+    }
+    const reach = { real, fake, unknown, unknownContext, contextual };
     contextReachCache.set(source, { runner, reach });
 
     return reach;
   } finally {
     computingReach.delete(source);
   }
+}
+
+/**
+ * The position of the context among the parameters of a registration's callback: the first, the second for a table
+ * run with `for` (Vitest's `test.for(rows)(name, (row, ctx) => …)`), or none for one run with `each`, whose callback
+ * takes a row's values.
+ */
+function registrationContextIndex(call: ts.CallExpression): number | undefined {
+  const registration = testRegistration(call) ?? describeRegistration(call);
+
+  if (!registration?.modifiers.includes('each')) return 0;
+  const factory = registrationFactory(call);
+
+  return factory !== undefined && propertyChain(factory).includes('for') ? 1 : undefined;
+}
+
+const callbackIndexCache = new WeakMap<
+  ts.SourceFile,
+  { runner: RunnerApi; indexes: Map<ts.Node, Set<number | undefined>> }
+>();
+
+/**
+ * Where a function takes the test context: for one a registration takes as its callback, inline or by name, the
+ * position `registrationContextIndex` gives; for any other function its first parameter.
+ */
+function registeredContextIndexes(fn: ts.Node, checker: ts.TypeChecker): Set<number | undefined> | undefined {
+  const source = fn.getSourceFile();
+  let cached = callbackIndexCache.get(source);
+
+  if (!cached || cached.runner !== runner) {
+    const indexes = new Map<ts.Node, Set<number | undefined>>();
+
+    for (const node of descendants(source)) {
+      if (!ts.isCallExpression(node)) continue;
+      const registration = testRegistration(node) ?? describeRegistration(node);
+
+      if (!registration?.callback) continue;
+      const callback = testFunction(registration.callback, checker);
+
+      if (callback)
+        indexes.set(callback, (indexes.get(callback) ?? new Set()).add(registrationContextIndex(node)));
+    }
+    cached = { runner, indexes };
+    callbackIndexCache.set(source, cached);
+  }
+
+  return cached.indexes.get(fn);
+}
+
+/**
+ * Whether a function is registered in ways that hand it the context at different positions, or a context in one and a
+ * table row in another (`test.each(rows)('row', check)` and `test('normal', check)`): which one its parameter is depends on
+ * the registration, so outside one it is no context, and in the one that hands a context it is not known either.
+ */
+function contextIndexConflict(fn: ts.Node, checker: ts.TypeChecker): boolean {
+  return (registeredContextIndexes(fn, checker)?.size ?? 0) > 1;
+}
+
+function contextIndexOf(fn: ts.Node, checker: ts.TypeChecker): number | undefined {
+  const indexes = registeredContextIndexes(fn, checker);
+
+  if (indexes === undefined) return 0;
+
+  return indexes.size === 1 ? [...indexes][0] : undefined;
 }
 
 const referencedCallbackCache = new WeakMap<ts.SourceFile, { runner: RunnerApi; callbacks: Set<ts.Node> }>();
@@ -11113,6 +15609,10 @@ function referencedCallbacks(source: ts.SourceFile, checker: ts.TypeChecker): Se
   for (const node of descendants(source)) {
     if (!ts.isCallExpression(node)) continue;
     const registration = testRegistration(node) ?? describeRegistration(node);
+
+    // A table-driven registration (`test.each(rows)`, `describe.each(rows)`, Vitest's `test.for(rows)`) hands its
+    // callback a row first, not a context.
+    if (registration?.modifiers.includes('each')) continue;
     const callback = registration
       ? registration.callback
       : runner.hooks.has(runnerExport(skipParens(node.expression))?.name ?? '')
@@ -12549,12 +17049,23 @@ function nondeterminismFor(node: ts.Node, fakeTimers: boolean): string[] {
   return values;
 }
 
-function callsHelperWithAssertion(body: ts.Node | undefined, source: ts.SourceFile): boolean {
+function callsHelperWithAssertion(
+  body: ts.Node | undefined,
+  source: ts.SourceFile,
+  checker?: ts.TypeChecker,
+): boolean {
   if (!body) return false;
   const names = new Set<string>();
+  // A call in a subtest that is skipped or a todo gates nothing.
+  const notGating = checker ? skippedSubtestBodies(body, checker).skipped : [];
 
   for (const node of descendants(body))
-    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) names.add(node.expression.text);
+    if (
+      ts.isCallExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      !notGating.some((fn) => contains(fn, node))
+    )
+      names.add(node.expression.text);
   let found = false;
   const visit = (node: ts.Node) => {
     if (ts.isFunctionDeclaration(node) && node.name && names.has(node.name.text)) {
@@ -12627,14 +17138,19 @@ function assertingHelpers(source: ts.SourceFile): Map<ts.Node, Set<number>> {
 }
 
 /** Names chained on an assertion: `expect(x).not.toThrow(e)` gives `not`, `toThrow`. */
-function matcherNames(assertion: ts.CallExpression): string[] {
+function matcherNames(
+  assertion: ts.CallExpression,
+  // Only the members that are called (`toThrow` in `expect(fn).not.toThrow()`), not those only read.
+  calledOnly = false,
+): string[] {
   const names: string[] = [];
 
   for (let current: ts.Node = assertion; ; ) {
     const parent = current.parent;
 
     if (ts.isPropertyAccessExpression(parent) && parent.expression === current) {
-      names.push(parent.name.text);
+      if (!calledOnly || (ts.isCallExpression(parent.parent) && parent.parent.expression === parent))
+        names.push(parent.name.text);
       current = parent;
     } else if (ts.isCallExpression(parent) && parent.expression === current) current = parent;
     else if (ts.isAwaitExpression(parent)) current = parent;
@@ -12708,10 +17224,18 @@ function isContextAssertion(
   const isContext = (identifier: ts.Identifier) => {
     const symbol = checker.getSymbolAtLocation(identifier);
 
-    return symbol !== undefined && parameters.has(symbol);
+    return (
+      symbol !== undefined &&
+      parameters.has(symbol) &&
+      !symbolWritten(symbol, identifier.getSourceFile(), checker)
+    );
   };
 
-  if (ts.isIdentifier(holder)) return CONTEXT_ASSERTIONS.has(callee.name.text) && isContext(holder);
+  // `t.is(…)`, and Vitest's `ctx.expect(…)` (the runner's `expect` read from the context).
+  if (ts.isIdentifier(holder))
+    return (
+      (CONTEXT_ASSERTIONS.has(callee.name.text) || runner.expect.has(callee.name.text)) && isContext(holder)
+    );
 
   // `t.assert.equal(...)`, `t.assert.called(fn)` and members not known yet; never `t.assert.bind`.
   return (
@@ -12891,9 +17415,470 @@ function isTypeLevelAssertion(node: ts.CallExpression): boolean {
 
 /** `expect(...)`, and the test runner's type-level checks (`expectTypeOf(...)`, `assertType(...)`). */
 function isExpectCall(node: ts.CallExpression): boolean {
-  const root = rootIdentifier(node.expression);
+  const root = rootIdentifierNode(node.expression);
 
-  return root !== undefined && (runner.expect.has(root) || runner.typeLevel.has(root));
+  if (root === undefined) return false;
+
+  // `expect = fake` anywhere: it may hold anything.
+  if (nameRebound(root)) return false;
+
+  // A global the file may have rebound in a way not followed (the global object handed on): not known.
+  if (globalMaybeRebound(root)) return false;
+
+  // The runner's global or import of that name, or a fixed local standing for it (`const check = expect`,
+  // `const { expect: check } = runner`); a local of the same name (`const expect = fake`, a parameter, a `catch`
+  // binding) is not.
+  const name = runner.expect.has(root.text) || runner.typeLevel.has(root.text) ? root.text : boundAs(root);
+
+  if (
+    name !== undefined &&
+    (runner.expect.has(name) || runner.typeLevel.has(name)) &&
+    assertionBinding(root) === 'runner'
+  )
+    return true;
+
+  // `expect` destructured from the test context under another name (`(row, { expect: check }) => check(x)`).
+  const destructured = runnerChecker ? contextMemberPath(root, runnerChecker) : undefined;
+
+  return destructured?.length === 1 && runner.expect.has(destructured[0] as string);
+}
+
+/**
+ * The name a fixed local stands for: the name a `const` alias holds (`const check = expect`), or the member a
+ * destructuring takes (`const { expect: check } = runner`). Undefined for anything else.
+ */
+function boundAs(identifier: ts.Identifier): string | undefined {
+  const declaration = runnerChecker?.getSymbolAtLocation(identifier)?.valueDeclaration;
+  const declared = declaration && ts.getNameOfDeclaration(declaration);
+
+  if (
+    !declaration ||
+    !runnerChecker ||
+    !declared ||
+    !ts.isIdentifier(declared) ||
+    !bindingFixed(declared, runnerChecker)
+  )
+    return undefined;
+
+  if (ts.isVariableDeclaration(declaration) && declaration.initializer) {
+    const value = skipValueWrappers(declaration.initializer);
+
+    // `const check = expect`, also through more `const` aliases (`const alias = runnerExpect; const check = alias`).
+    if (ts.isIdentifier(value)) return aliasEndName(value) ?? value.text;
+
+    // `const check = runner.expect`, `runner['expect']`: the member read (whose holder `assertionBinding` judges).
+    if (ts.isPropertyAccessExpression(value)) return value.name.text;
+
+    return ts.isElementAccessExpression(value) && ts.isStringLiteralLike(value.argumentExpression)
+      ? value.argumentExpression.text
+      : undefined;
+  }
+
+  if (
+    ts.isBindingElement(declaration) &&
+    ts.isObjectBindingPattern(declaration.parent) &&
+    !declaration.dotDotDotToken
+  ) {
+    const key = declaration.propertyName ?? declaration.name;
+
+    return ts.isIdentifier(key) || ts.isStringLiteralLike(key) ? key.text : undefined;
+  }
+
+  return undefined;
+}
+
+/**
+ * The member of a package's namespace a name is bound to, destructured (`const { expect } = runner`) or read
+ * (`const expect = runner.expect`, `runner['expect']`), with `import * as runner from 'vitest'`, also through a `const`
+ * alias of the namespace: `runner` when the member is one of the runner's assertion names and neither the name nor the
+ * namespace is ever written again, `unknown` when the namespace or the member is not shown to be such, and undefined
+ * when what it is taken from is not a namespace import at all (a local object).
+ */
+function namespaceMember(declaration: ts.Declaration, depth = 0): 'runner' | 'unknown' | undefined {
+  let initializer: ts.Expression | undefined;
+  let key: ts.Node | undefined;
+
+  if (ts.isBindingElement(declaration)) {
+    const holder = declaration.parent.parent;
+
+    if (
+      !ts.isObjectBindingPattern(declaration.parent) ||
+      declaration.dotDotDotToken ||
+      !ts.isVariableDeclaration(holder) ||
+      !holder.initializer
+    )
+      return undefined;
+    initializer = holder.initializer;
+    key = declaration.propertyName ?? declaration.name;
+  } else if (ts.isVariableDeclaration(declaration) && declaration.initializer) {
+    const read = skipValueWrappers(declaration.initializer);
+
+    if (ts.isPropertyAccessExpression(read)) {
+      initializer = read.expression;
+      key = read.name;
+    } else if (ts.isElementAccessExpression(read)) {
+      initializer = read.expression;
+      // Only a literal key names the member; a computed one (`runner[name]`) may be any, so it is not known.
+      key = ts.isStringLiteralLike(read.argumentExpression) ? read.argumentExpression : undefined;
+    } else return undefined;
+  } else return undefined;
+  const source = skipValueWrappers(initializer);
+  const name = ts.getNameOfDeclaration(declaration);
+
+  if (!ts.isIdentifier(source) || runnerChecker === undefined) return undefined;
+  const namespace = (identifier: ts.Identifier, level: number): 'package' | 'other' | undefined => {
+    // A binding of the namespace, or an alias of it, written anywhere: not known.
+    if (nameRebound(identifier)) return 'other';
+    const target = runnerChecker?.getSymbolAtLocation(identifier)?.declarations?.[0];
+
+    if (target && ts.isNamespaceImport(target)) {
+      const from = ts.findAncestor(target, ts.isImportDeclaration);
+
+      return from && ts.isStringLiteral(from.moduleSpecifier) && !/^[./]/.test(from.moduleSpecifier.text)
+        ? 'package'
+        : 'other';
+    }
+
+    if (
+      target &&
+      ts.isVariableDeclaration(target) &&
+      target.initializer &&
+      ts.isIdentifier(skipValueWrappers(target.initializer)) &&
+      (ts.getCombinedNodeFlags(target) & ts.NodeFlags.Const) !== 0
+    )
+      return level < ALIAS_DEPTH
+        ? namespace(skipValueWrappers(target.initializer) as ts.Identifier, level + 1)
+        : 'other';
+
+    return undefined;
+  };
+  const kind = namespace(source, depth);
+
+  if (kind === undefined) return undefined;
+  const member = key && (ts.isIdentifier(key) || ts.isStringLiteralLike(key)) ? key.text : undefined;
+  const fixed = name !== undefined && ts.isIdentifier(name) && bindingFixed(name, runnerChecker);
+
+  return kind === 'package' &&
+    fixed &&
+    member !== undefined &&
+    (runner.expect.has(member) ||
+      runner.typeLevel.has(member) ||
+      runner.assertObjects.has(member) ||
+      member === 'assert')
+    ? 'runner'
+    : 'unknown';
+}
+
+/**
+ * The name the end of a chain of fixed `const` aliases stands for: the name imported for an import
+ * (`import { expect as runnerExpect }` is `expect`), its own text for a global (declared ambiently, or not at all), and
+ * what `boundAs` reads for a destructured or member read. Undefined for any other local, or a chain too long to follow.
+ */
+function aliasEndName(identifier: ts.Identifier, depth = 0): string | undefined {
+  const declaration = runnerChecker?.getSymbolAtLocation(identifier)?.declarations?.[0];
+
+  if (declaration === undefined || ambientDeclaration(declaration)) return identifier.text;
+
+  if (ts.isImportSpecifier(declaration)) return (declaration.propertyName ?? declaration.name).text;
+
+  if (
+    ts.isVariableDeclaration(declaration) &&
+    declaration.initializer &&
+    ts.isIdentifier(declaration.name) &&
+    runnerChecker !== undefined &&
+    bindingFixed(declaration.name, runnerChecker)
+  ) {
+    const value = skipValueWrappers(declaration.initializer);
+
+    if (ts.isIdentifier(value)) return depth < ALIAS_DEPTH ? aliasEndName(value, depth + 1) : undefined;
+  }
+
+  return boundAs(identifier);
+}
+
+/** Whether a name (as `aliasEndName` gives it) is one of the runner's assertion names. */
+function assertionNamed(name: string | undefined): boolean {
+  return (
+    name !== undefined &&
+    (runner.expect.has(name) ||
+      runner.typeLevel.has(name) ||
+      runner.assertObjects.has(name) ||
+      name === 'assert')
+  );
+}
+
+/**
+ * What a name an assertion is called through stands for. `runner`: a global (declared ambiently, or not at all), an
+ * import of a package (`import { expect } from 'vitest'`), or a local module's re-export of one (`export { expect }
+ * from 'vitest'`, `export * from 'vitest'`, `import { expect } from 'vitest'; export { expect }`). `local`: something
+ * the file declares itself (a variable, parameter, `catch` binding, destructured name, function or class), which is not
+ * the runner's. `unknown`: an import of a local module that is not shown to re-export a package's.
+ */
+function assertionBinding(identifier: ts.Identifier, depth = 0): 'runner' | 'local' | 'unknown' {
+  const declarations = runnerChecker?.getSymbolAtLocation(identifier)?.declarations ?? [];
+  let unknown = false;
+
+  const source = identifier.getSourceFile();
+
+  for (const declaration of declarations) {
+    if (ambientDeclaration(declaration)) continue;
+    const file = declaration.getSourceFile();
+
+    // A script's top-level declaration in another file (a JavaScript file without imports or exports shares the
+    // global scope in TypeScript's view): each test file runs in its own realm, so another test file's does not reach
+    // this one. One this file imports or requires may: not known.
+    if (file !== source) {
+      if (loadedBy(source, file)) unknown = true;
+      continue;
+    }
+
+    if (
+      !ts.isImportSpecifier(declaration) &&
+      !ts.isImportClause(declaration) &&
+      !ts.isNamespaceImport(declaration)
+    ) {
+      // `const expect = runnerExpect`: what the alias stands for. One that may be written again, or a chain too long to
+      // follow, is not known.
+      const aliased =
+        ts.isVariableDeclaration(declaration) && declaration.initializer
+          ? skipValueWrappers(declaration.initializer)
+          : undefined;
+
+      if (aliased && ts.isIdentifier(aliased) && ts.isVariableDeclaration(declaration)) {
+        const fixed =
+          ts.isIdentifier(declaration.name) &&
+          runnerChecker !== undefined &&
+          bindingFixed(declaration.name, runnerChecker);
+        const target = fixed && depth < ALIAS_DEPTH ? assertionBinding(aliased, depth + 1) : 'unknown';
+
+        if (target === 'local') return 'local';
+
+        // A global or an import the runner's only by its own name (`const expect = runnerExpect`): an alias of any
+        // other global or package function (`const assert = setTimeout`, `const expect = spy`) is not known to assert.
+        // The name it aliases written anywhere (`expect = fake`, `globalThis.expect = fake`): not known either.
+        if (
+          target === 'unknown' ||
+          // Judged where the chain of aliases ends (`const alias = runnerExpect; const expect = alias`).
+          !assertionNamed(aliasEndName(aliased)) ||
+          nameRebound(aliased) ||
+          globalMaybeRebound(aliased)
+        )
+          unknown = true;
+        continue;
+      }
+
+      // `const { expect } = runner`, `const expect = runner.expect` with `import * as runner from 'vitest'`: as the
+      // same import.
+      const member = namespaceMember(declaration);
+
+      if (member !== undefined) {
+        if (member === 'unknown') unknown = true;
+        continue;
+      }
+
+      // `const { expect } = require('@jest/globals')`, `const expect = require('chai').expect`: as the same import.
+      const required = requiredBinding(declaration);
+
+      if (required === undefined) return 'local';
+
+      if (required === 'unknown') unknown = true;
+      continue;
+    }
+    const from = ts.findAncestor(declaration, ts.isImportDeclaration);
+
+    if (!from || !ts.isStringLiteral(from.moduleSpecifier)) {
+      unknown = true;
+      continue;
+    }
+
+    if (!/^[./]/.test(from.moduleSpecifier.text)) continue;
+    const name = ts.isImportSpecifier(declaration)
+      ? (declaration.propertyName ?? declaration.name).text
+      : ts.isImportClause(declaration)
+        ? 'default'
+        : undefined;
+
+    if (name === undefined || !reexportsPackage(moduleFile(from.moduleSpecifier), name, 0)) unknown = true;
+  }
+
+  return unknown ? 'unknown' : 'runner';
+}
+
+/**
+ * Whether a call goes through an assertion name (the runner's `expect`, a type-level check, an assertion object) that
+ * is imported from a local module not shown to re-export the runner's (see `assertionBinding`).
+ */
+function unknownAssertionBinding(call: ts.CallExpression): boolean {
+  const root = rootIdentifierNode(call.expression);
+
+  if (root === undefined) return false;
+  const named =
+    runner.expect.has(root.text) ||
+    runner.typeLevel.has(root.text) ||
+    (ts.isPropertyAccessExpression(call.expression) &&
+      runner.assertObjects.has(call.expression.expression.getText()));
+
+  return named && (assertionBinding(root) === 'unknown' || globalMaybeRebound(root));
+}
+
+/**
+ * What a `const` bound to a `require` stands for (`const expect = require('chai').expect`, `const { expect } =
+ * require('@jest/globals')`): `runner` for a package's, as its import would be; `unknown` for a local module's not shown
+ * to re-export a package's; undefined when it is not bound to a `require`.
+ */
+function requiredBinding(declaration: ts.Declaration): 'runner' | 'unknown' | undefined {
+  const declared = ts.getNameOfDeclaration(declaration);
+  const bound = declared && ts.isIdentifier(declared) ? declared : undefined;
+  let holder: ts.Node = declaration;
+  let name: string | undefined;
+
+  // `{ expect }` or `{ expect: e }` in a destructuring: the member taken.
+  while (ts.isBindingElement(holder)) {
+    if (holder.dotDotDotToken || !ts.isObjectBindingPattern(holder.parent)) return undefined;
+    const key = holder.propertyName ?? holder.name;
+
+    if (name === undefined) name = ts.isIdentifier(key) || ts.isStringLiteralLike(key) ? key.text : undefined;
+    holder = holder.parent.parent;
+  }
+
+  if (
+    !ts.isVariableDeclaration(holder) ||
+    holder.initializer === undefined ||
+    !(
+      ts.getCombinedNodeFlags(holder) & ts.NodeFlags.Const ||
+      // A `var` or `let` that nothing writes again (`var expect = require('chai').expect`).
+      (runnerChecker !== undefined && bound !== undefined && bindingFixed(bound, runnerChecker))
+    )
+  )
+    return undefined;
+  const loaded = requiredModule(holder.initializer);
+
+  if (loaded === undefined) {
+    // `require(name)` with a name that is not written out: the module it loads is not known.
+    let call: ts.Expression = skipValueWrappers(holder.initializer);
+
+    while (ts.isPropertyAccessExpression(call) || ts.isElementAccessExpression(call))
+      call = skipValueWrappers(call.expression);
+
+    return ts.isCallExpression(call) && requireFunction(call.expression) ? 'unknown' : undefined;
+  }
+
+  if (!/^[./]/.test(loaded)) return 'runner';
+  // `require('./setup').expect`: the member read.
+  const value = skipValueWrappers(holder.initializer);
+
+  if (name === undefined && (ts.isPropertyAccessExpression(value) || ts.isElementAccessExpression(value)))
+    name = memberName(value);
+  let call: ts.Expression = value;
+
+  while (ts.isPropertyAccessExpression(call) || ts.isElementAccessExpression(call))
+    call = skipValueWrappers(call.expression);
+  const specifier = ts.isCallExpression(call) ? call.arguments[0] : undefined;
+
+  return name !== undefined && specifier !== undefined && reexportsPackage(moduleFile(specifier), name, 0)
+    ? 'runner'
+    : 'unknown';
+}
+
+/** Whether a file imports or requires another (directly), so that its code runs in the same realm. */
+function loadedBy(source: ts.SourceFile, file: ts.SourceFile): boolean {
+  return descendants(source).some((node) => {
+    const specifier =
+      ts.isImportDeclaration(node) || ts.isExportDeclaration(node)
+        ? node.moduleSpecifier
+        : ts.isCallExpression(node) &&
+            node.arguments.length === 1 &&
+            ts.isStringLiteralLike(node.arguments[0] as ts.Expression)
+          ? node.arguments[0]
+          : undefined;
+
+    return specifier !== undefined && moduleFile(specifier) === file;
+  });
+}
+
+/** The source file a module specifier resolves to, if the program has it. */
+function moduleFile(specifier: ts.Expression): ts.SourceFile | undefined {
+  const declaration = runnerChecker?.getSymbolAtLocation(specifier)?.valueDeclaration;
+
+  return declaration && ts.isSourceFile(declaration) ? declaration : undefined;
+}
+
+/**
+ * Whether a module exports `name` as a package's export: re-exported from a package by name or with `export *`, or
+ * imported from one and exported, through any depth of local modules. A name it declares itself is not.
+ */
+function reexportsPackage(source: ts.SourceFile | undefined, name: string, depth: number): boolean {
+  if (source === undefined || depth > ALIAS_DEPTH) return false;
+  const fromPackage = (specifier: ts.Expression | undefined) =>
+    specifier !== undefined && ts.isStringLiteral(specifier) && !/^[./]/.test(specifier.text);
+  let star = false;
+
+  for (const statement of source.statements) {
+    if (!ts.isExportDeclaration(statement) || statement.isTypeOnly) continue;
+    const specifier = statement.moduleSpecifier;
+    const clause = statement.exportClause;
+
+    // `export * from 'vitest'` (or from a local module that re-exports it).
+    if (clause === undefined) {
+      if (fromPackage(specifier) || (specifier && reexportsPackage(moduleFile(specifier), name, depth + 1)))
+        star = true;
+      continue;
+    }
+
+    if (!ts.isNamedExports(clause)) continue;
+    const element = clause.elements.find((each) => each.name.text === name && !each.isTypeOnly);
+
+    if (element === undefined) continue;
+    const local = (element.propertyName ?? element.name).text;
+
+    // `export { expect } from 'vitest'`, or from a local module.
+    if (specifier !== undefined)
+      return fromPackage(specifier) || reexportsPackage(moduleFile(specifier), local, depth + 1);
+
+    // `import { expect } from 'vitest'; export { expect }`.
+    for (const other of source.statements) {
+      if (!ts.isImportDeclaration(other) || !other.importClause || other.importClause.isTypeOnly) continue;
+      const bindings = other.importClause.namedBindings;
+      const imported =
+        bindings && ts.isNamedImports(bindings)
+          ? bindings.elements.find((each) => each.name.text === local && !each.isTypeOnly)
+          : undefined;
+
+      if (imported === undefined) continue;
+      const original = (imported.propertyName ?? imported.name).text;
+
+      return (
+        fromPackage(other.moduleSpecifier) ||
+        reexportsPackage(moduleFile(other.moduleSpecifier), original, depth + 1)
+      );
+    }
+
+    return false;
+  }
+
+  // Through `export *` only when the module declares no export of that name itself.
+  return star && !declaresExport(source, name);
+}
+
+/** Whether a module declares an export of that name itself (`export const expect = …`, `export function expect`). */
+function declaresExport(source: ts.SourceFile, name: string): boolean {
+  return source.statements.some((statement) => {
+    const exported =
+      ts.canHaveModifiers(statement) &&
+      (ts.getModifiers(statement) ?? []).some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword);
+
+    if (!exported) return false;
+
+    if (ts.isVariableStatement(statement))
+      return statement.declarationList.declarations.some(
+        (declaration) => ts.isIdentifier(declaration.name) && declaration.name.text === name,
+      );
+
+    return (
+      (ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) &&
+      statement.name?.text === name
+    );
+  });
 }
 
 /**
@@ -12902,12 +17887,21 @@ function isExpectCall(node: ts.CallExpression): boolean {
  * `assert.strict.equal(a, b)` with `assert` from `node:assert`).
  */
 function isAssertCall(node: ts.CallExpression): boolean {
-  if (
-    ts.isPropertyAccessExpression(node.expression) &&
-    (runner.assertObjects.has(node.expression.expression.getText()) ||
-      runner.assertionCounts.has(node.expression.name.text))
-  )
-    return true;
+  if (ts.isPropertyAccessExpression(node.expression)) {
+    const holder = rootIdentifierNode(node.expression.expression);
+
+    // Not through a local of the name (`const assert = fake`), nor one written anywhere.
+    if (
+      runner.assertObjects.has(node.expression.expression.getText()) &&
+      !(
+        holder &&
+        (assertionBinding(holder) !== 'runner' || nameRebound(holder) || globalMaybeRebound(holder))
+      )
+    )
+      return true;
+
+    if (runner.assertionCounts.has(node.expression.name.text)) return true;
+  }
   // A call that runs a node:assert function, never one that only reads or binds it (`assert.equal.bind(...)`).
   return nodeAssertName(node) !== undefined;
 }
@@ -13019,7 +18013,11 @@ function requiredExport(expression: ts.Expression): string {
  * Node's types, or none at all), or a name bound to `createRequire(…)` (`const load = createRequire(import.meta.url)`).
  */
 function isCommonJsRequire(identifier: ts.Identifier): boolean {
-  const declarations = runnerChecker?.getSymbolAtLocation(identifier)?.declarations ?? [];
+  const symbol = runnerChecker?.getSymbolAtLocation(identifier);
+  const declarations = symbol?.declarations ?? [];
+
+  // `require = fake` (or a `let` holding `createRequire(…)` written again) may load anything.
+  if (nameRebound(identifier)) return false;
 
   // `const load = createRequire(import.meta.url)`, under any name, at the top level or in a function.
   if (identifier.text !== 'require')
@@ -13064,7 +18062,11 @@ const decidingCreateRequire = new Set<ts.Node>();
 function nodeCreateRequire(expression: ts.Expression): boolean {
   const value = skipParens(expression);
 
-  if (decidingCreateRequire.has(value)) return false;
+  if (decidingCreateRequire.has(value)) {
+    provisionalAnswers++;
+
+    return false;
+  }
   decidingCreateRequire.add(value);
 
   try {
@@ -13227,6 +18229,12 @@ function bindAssertNames(
   exported: string,
 ): void {
   if (ts.isIdentifier(name)) {
+    // A `let` or `var` written anywhere (`assert = fake`) may hold anything.
+    if (
+      !(ts.getCombinedNodeFlags(name.parent) & ts.NodeFlags.Const) &&
+      !(runnerChecker && bindingFixed(name, runnerChecker))
+    )
+      return;
     names.set(name.text, { declaration, exported });
 
     return;
@@ -13279,6 +18287,10 @@ function propertyChain(expression: ts.Expression): string[] {
 }
 
 function descendants(node: ts.Node): ts.Node[] {
+  // A whole file is walked by many scans: once is enough (callers never change the list).
+  const cached = ts.isSourceFile(node) ? fileNodes.get(node) : undefined;
+
+  if (cached) return cached;
   const result: ts.Node[] = [];
   const visit = (current: ts.Node) => {
     result.push(current);
@@ -13286,7 +18298,32 @@ function descendants(node: ts.Node): ts.Node[] {
   };
   ts.forEachChild(node, visit);
 
+  if (ts.isSourceFile(node)) fileNodes.set(node, result);
+
   return result;
+}
+
+const fileNodes = new WeakMap<ts.SourceFile, ts.Node[]>();
+const fileNames = new WeakMap<ts.SourceFile, Map<string, ts.Identifier[]>>();
+
+/** The identifiers of a file with a given text, indexed once per file. */
+function identifiersNamed(source: ts.SourceFile, text: string): readonly ts.Identifier[] {
+  let index = fileNames.get(source);
+
+  if (index === undefined) {
+    index = new Map();
+
+    for (const node of descendants(source))
+      if (ts.isIdentifier(node)) {
+        const list = index.get(node.text);
+
+        if (list) list.push(node);
+        else index.set(node.text, [node]);
+      }
+    fileNames.set(source, index);
+  }
+
+  return index.get(text) ?? [];
 }
 
 function contains(parent: ts.Node, child: ts.Node): boolean {
