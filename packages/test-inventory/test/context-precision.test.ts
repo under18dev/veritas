@@ -3894,4 +3894,57 @@ describe('test contexts and ordinary helpers', () => {
     for (const name of ['function called in the default', 'function called by the helper'])
       expect.soft(byName(tests, name).suspicions, name).toContain('opaque_call');
   });
+
+  it('takes a function named only as the callback of other tests as theirs', () => {
+    const root = tempProject({
+      'src/app.ts': 'export class App { on(handler: () => void) { handler(); } }\n',
+      'test/named.test.ts': `
+        import { expect, test } from 'vitest';
+        import { App } from '../src/app';
+        let hit = false;
+        let held = false;
+        function writer() { new App().on(() => { hit = true; }); }
+        const holder = () => { new App().on(() => { held = true; }); };
+        test('constant', () => { expect(hit).toBe(false); });
+        test('constant of a const callback', () => { expect(held).toBe(false); });
+        test('writes', writer);
+        test('holds', holder);
+      `,
+      'test/called.test.ts': `
+        import { expect, test } from 'vitest';
+        import { App } from '../src/app';
+        let hit = false;
+        function writer() { new App().on(() => { hit = true; }); }
+        function indirect() { writer(); }
+        test('constant calling the writer', () => { indirect(); expect(hit).toBe(false); });
+        test('writes', writer);
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of ['constant', 'constant of a const callback']) {
+      expect.soft(byName(tests, name).suspicions, name).not.toContain('opaque_call');
+      expect.soft(byName(tests, name).suspicions, name).toContain('target_not_called');
+    }
+    expect.soft(byName(tests, 'constant calling the writer').suspicions).toContain('opaque_call');
+  });
+
+  it('takes a parameter default calling a local function with project code as running it', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/default-local.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        function run(f: () => number) { return f(); }
+        function check(n = run(() => svc.price(1))) { expect(n).toBe(2); }
+        function plain(n = run(() => 1)) { expect(n).toBe(1); }
+        test('local call handed project code', () => { check(); });
+        test('local call handed plain code', () => { plain(); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    expect.soft(byName(tests, 'local call handed project code').suspicions).toContain('opaque_call');
+    expect.soft(byName(tests, 'local call handed plain code').suspicions).not.toContain('opaque_call');
+  });
 });

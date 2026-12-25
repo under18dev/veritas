@@ -12073,6 +12073,53 @@ function assertionReadsProjectSideEffect(
    * Whether a function is shown never to run: declared by name (a function declaration, or a `const` holding a
    * function) that is neither exported nor referenced anywhere in the file. Anything else may run.
    */
+  /**
+   * Whether a function declaration, or a `const` holding a function, is named only as the callback of test
+   * registrations (`test('writes', writer)`), never exported or used otherwise: it runs as those tests, not as the
+   * analysed one (whose own callback is its body). Any other use (a call, an export, a value handed on) may run it
+   * anywhere.
+   */
+  const otherTestsCallback = (fn: ts.Node): boolean => {
+    const name = nameOf(fn);
+    const declaration = ts.isFunctionDeclaration(fn) ? fn : fn.parent;
+
+    if (
+      !name ||
+      !ts.isIdentifier(name) ||
+      (ts.isVariableDeclaration(declaration) &&
+        (ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) === 0)
+    )
+      return false;
+    const holder = ts.isVariableDeclaration(declaration) ? declaration.parent.parent : declaration;
+
+    if (
+      ts.canHaveModifiers(holder) &&
+      (ts.getModifiers(holder) ?? []).some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword)
+    )
+      return false;
+    const symbol = checker.getSymbolAtLocation(name);
+    const references = descendants(source).filter(
+      (node): node is ts.Identifier =>
+        ts.isIdentifier(node) &&
+        node !== name &&
+        (ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
+          ? checker.getShorthandAssignmentValueSymbol(node.parent)
+          : checker.getSymbolAtLocation(node)) === symbol,
+    );
+
+    return (
+      symbol !== undefined &&
+      references.length > 0 &&
+      references.every((reference) => {
+        let argument: ts.Node = reference;
+
+        while (ts.isParenthesizedExpression(argument.parent)) argument = argument.parent;
+        const call = argument.parent;
+
+        return ts.isCallExpression(call) && testRegistration(call)?.callback === argument;
+      })
+    );
+  };
   const unreferencedFunction = (fn: ts.Node): boolean => {
     const name = nameOf(fn);
     const declaration = ts.isFunctionDeclaration(fn) ? fn : fn.parent;
@@ -12105,8 +12152,10 @@ function assertionReadsProjectSideEffect(
     for (let current: ts.Node = node.parent; current && !ts.isSourceFile(current); current = current.parent) {
       if (current === body.parent) return true;
 
-      // A named function nothing references or exports never runs: what it writes cannot decide the assertion.
-      if (isFunctionLike(current) && unreferencedFunction(current)) return false;
+      // A named function nothing references or exports never runs: what it writes cannot decide the assertion. Nor
+      // does, for this test, one named only as the callback of other tests (`test('writes', writer)`).
+      if (isFunctionLike(current) && (unreferencedFunction(current) || otherTestsCallback(current)))
+        return false;
 
       if (!isFunction(current) || !ts.isCallExpression(current.parent)) continue;
       const call = current.parent;
@@ -12577,10 +12626,10 @@ function defaultMayRunProject(initializer: ts.Expression, ctx: Ctx): boolean {
     const callee = skipValueWrappers(node.expression);
     const kind = calleeKind(ts.isPropertyAccessExpression(callee) ? callee.name : callee, ctx);
 
-    if (kind === 'local') return false;
-
+    // A local function reaching no project code of its own, an external one or a package's runs project code only
+    // through what it is handed (`run(() => svc.price(1))`, `pkg(svc)`).
     return (
-      kind !== 'external' ||
+      (kind !== 'external' && kind !== 'local') ||
       (ts.isPropertyAccessExpression(callee) && mayBeProjectValue(callee.expression, ctx, new Set())) ||
       (node.arguments ?? []).some((argument) =>
         mayBeProjectValue(ts.isSpreadElement(argument) ? argument.expression : argument, ctx, new Set()),
