@@ -4215,4 +4215,73 @@ describe('test contexts and ordinary helpers', () => {
     expect.soft(byName(tests, 'named in a type').suspicions).not.toContain('opaque_call');
     expect.soft(byName(tests, 'held as a value').suspicions).toContain('opaque_call');
   });
+
+  it('takes no member handed to project code as an object whose descriptors are fixed', () => {
+    const root = tempProject({
+      'src/svc.ts': `${SERVICE}export function install(h: any) { Object.defineProperty(h, 'n', { get: () => svc.price(1) }); }\n`,
+      'test/descriptors.test.ts': `
+        import { expect, test } from 'vitest';
+        import { install } from '../src/svc';
+        function check(o) { expect(o.n).toBe(2); }
+        const box = { holder: { n: 1 } };
+        install(box.holder);
+        const kept = { holder: { n: 1 } };
+        test('member handed to project code', () => { check(box.holder); });
+        test('member kept in the test', () => { check(kept.holder); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    expect.soft(byName(tests, 'member handed to project code').suspicions).toContain('opaque_call');
+    expect.soft(byName(tests, 'member kept in the test').suspicions).not.toContain('opaque_call');
+  });
+
+  it('takes no instance field initializer or negation in a parameter default as running project code', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/default-class.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        function instanceField(c = class { n = svc.price(1); }) { expect(typeof c).toBe('function'); }
+        function negated(b = !svc) { expect(b).toBe(false); }
+        function computed(c = class { [(svc as any).key]() {} }) { expect(typeof c).toBe('function'); }
+        function staticField(c = class { static n = svc.price(1); }) { expect(typeof c).toBe('function'); }
+        function plus(n = +svc) { expect(n).toBe(1); }
+        test('instance field in a default', () => { instanceField(); });
+        test('negation in a default', () => { negated(); });
+        test('computed name in a default', () => { computed(); });
+        test('static field in a default', () => { staticField(); });
+        test('unary plus in a default', () => { plus(); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of ['instance field in a default', 'negation in a default'])
+      expect.soft(byName(tests, name).suspicions, name).not.toContain('opaque_call');
+    for (const name of ['computed name in a default', 'static field in a default', 'unary plus in a default'])
+      expect.soft(byName(tests, name).suspicions, name).toContain('opaque_call');
+  });
+
+  it('takes a container copied with a replacer that may keep what it gets as escaping', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/replacer.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        function check(o) { expect(o.price(1)).toBe(2); }
+        const kept: any[] = [];
+        const viaReplacer: any = { inner: {} };
+        JSON.stringify(viaReplacer, (key, value) => (kept.push(value), value));
+        kept[1].svc = svc;
+        const plain: any = { inner: {} };
+        JSON.stringify(plain, (key, value) => value);
+        test('replacer keeping values', () => { check(viaReplacer.inner.svc); });
+        test('replacer only passing values', () => { check(plain.inner.svc); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    expect.soft(byName(tests, 'replacer keeping values').suspicions).toContain('opaque_call');
+    expect.soft(byName(tests, 'replacer only passing values').suspicions).not.toContain('opaque_call');
+  });
 });

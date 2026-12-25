@@ -12775,6 +12775,15 @@ function defaultMayRunProject(initializer: ts.Expression, ctx: Ctx): boolean {
       current !== initializer.parent;
       child = current, current = current.parent
     ) {
+      // An instance field of a class written in it is set only when an instance is made (`class { n = svc.price(1) }`),
+      // as `inertEvaluation` reads a class.
+      if (
+        ts.isPropertyDeclaration(current) &&
+        current.initializer === child &&
+        !(ts.getModifiers(current) ?? []).some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword)
+      )
+        return true;
+
       // A computed name (`[svc.key]() {}` in a class or object literal) is evaluated where it is written.
       if (!isFunctionBody(current) || (current as ts.SignatureDeclaration).name === child) continue;
       let callee: ts.Node = current;
@@ -12802,7 +12811,9 @@ function defaultMayRunProject(initializer: ts.Expression, ctx: Ctx): boolean {
         !NON_COERCING_OPERATORS.has(node.operatorToken.kind) && (project(node.left) || project(node.right))
       );
 
-    if (ts.isPrefixUnaryExpression(node)) return project(node.operand);
+    // `!` only tests a value; `+`, `-` and `~` turn it into a number.
+    if (ts.isPrefixUnaryExpression(node))
+      return node.operator !== ts.SyntaxKind.ExclamationToken && project(node.operand);
 
     if (!ts.isCallExpression(node) && !ts.isNewExpression(node)) return false;
     const callee = skipValueWrappers(node.expression);
@@ -13555,18 +13566,24 @@ function descriptorsFixed(expression: ts.Expression, ctx: Ctx): boolean {
     )
       return true;
     let use: ts.Node = node;
+    let member = false;
 
-    while (valueWrapper(use.parent)) use = use.parent;
+    // Through its members (`box.holder`), which hold objects of its own whose descriptors count as much.
+    for (;;) {
+      const parent = use.parent;
+
+      if (valueWrapper(parent)) use = parent;
+      else if (
+        (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) &&
+        parent.expression === use
+      ) {
+        use = parent;
+        member = true;
+      } else break;
+    }
     const parent = use.parent;
 
-    // Its members read, written or called.
-    if (
-      (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) &&
-      parent.expression === use
-    )
-      return true;
-
-    // Handed to a function of the test files, which may only use it as above or hand it on (judged where it does).
+    // Handed to a function of the test files, which may only use it as below or hand it on (judged where it does).
     if (ts.isCallExpression(parent) && parent.arguments.some((argument) => argument === use)) {
       const callee = skipParens(parent.expression);
       const target = ts.isIdentifier(callee)
@@ -13578,15 +13595,29 @@ function descriptorsFixed(expression: ts.Expression, ctx: Ctx): boolean {
           : target;
 
       return (
-        fn !== undefined &&
-        isFunctionLike(fn) &&
-        !ctx.projectSet.has(path.resolve(fn.getSourceFile().fileName)) &&
-        !fn.getSourceFile().isDeclarationFile &&
-        !DESCRIPTOR_TEXT.test(fn.getSourceFile().text)
+        (member && primitiveType(checker.getTypeAtLocation(use))) ||
+        (fn !== undefined &&
+          isFunctionLike(fn) &&
+          !ctx.projectSet.has(path.resolve(fn.getSourceFile().fileName)) &&
+          !fn.getSourceFile().isDeclarationFile &&
+          !DESCRIPTOR_TEXT.test(fn.getSourceFile().text))
       );
     }
 
-    return false;
+    if (!member) return false;
+
+    // A member read, written or called: a method called, a member written, a primitive read or a read only as a
+    // value. One that is an object, handed to project code or a package (`svc.install(box.holder)`), aliased or stored,
+    // may have its properties redefined there.
+    return (
+      (ts.isCallExpression(parent) && parent.expression === use) ||
+      (ts.isBinaryExpression(parent) &&
+        parent.left === use &&
+        parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+        parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment) ||
+      primitiveType(checker.getTypeAtLocation(use)) ||
+      (primitiveUse(use) && !handedToHasInstance(use, checker))
+    );
   });
 }
 
@@ -14229,7 +14260,7 @@ function containerUsesStore(name: ts.Identifier, ctx: Ctx, seen: Set<ts.Node>, h
       )
         return false;
 
-      if (kind === 'external') return !copyingCall(call, checker);
+      if (kind === 'external') return !copyingCall(call, checker) || callbackMayKeep(call, chain, ctx, seen);
 
       if (kind === 'local' || kind === 'impure')
         return calleeMayStore(call, chain as ts.Expression, ctx, seen);
@@ -14324,6 +14355,76 @@ function containerUsesStore(name: ts.Identifier, ctx: Ctx, seen: Set<ts.Node>, h
 /** Whether a call is one of the standard library's that copies or only reads its arguments (see `COPYING_CALLS`). */
 function copyingCall(call: ts.CallExpression, checker: ts.TypeChecker): boolean {
   return [...COPYING_CALLS].some((name) => standardCall(call, name, checker));
+}
+
+/**
+ * Whether a copying call is handed, besides the container, a callback it runs with what it copies (`JSON.stringify`'s
+ * replacer gets every value, the container's members included, and the holder as `this`), which may keep any of it: one
+ * not written in place or naming a local function, one using `this` or `arguments`, or one with a parameter that may
+ * store what it gets (see `storesProjectValue`).
+ */
+function callbackMayKeep(call: ts.CallExpression, container: ts.Node, ctx: Ctx, seen: Set<ts.Node>): boolean {
+  const { checker } = ctx;
+
+  return call.arguments.some((argument) => {
+    if (argument === container || contains(argument, container)) return false;
+    const value = skipValueWrappers(argument);
+    const declaration = ts.isIdentifier(value)
+      ? checker.getSymbolAtLocation(value)?.valueDeclaration
+      : undefined;
+    const fn = isFunctionLike(value)
+      ? value
+      : declaration && ts.isVariableDeclaration(declaration) && declaration.initializer
+        ? skipValueWrappers(declaration.initializer)
+        : declaration;
+
+    if (fn === undefined || !isFunctionLike(fn)) return mayBeCallable(checker.getTypeAtLocation(value));
+
+    if (
+      fn.getSourceFile().isDeclarationFile ||
+      ctx.projectSet.has(path.resolve(fn.getSourceFile().fileName)) ||
+      readsArguments(fn) ||
+      (!ts.isArrowFunction(fn) && descendants(fn).some((node) => node.kind === ts.SyntaxKind.ThisKeyword))
+    )
+      return true;
+
+    // What it gives back is only copied by the call (`(key, value) => value`); any other use is judged as a container's.
+    const onlyGivenBack = (name: ts.Identifier) => {
+      const symbol = checker.getSymbolAtLocation(name);
+
+      return identifiersNamed(name.getSourceFile(), name.text).every((node) => {
+        if (node === name || !contains(fn, node) || checker.getSymbolAtLocation(node) !== symbol) return true;
+        let use: ts.Node = node;
+
+        while (
+          valueWrapper(use.parent) ||
+          (ts.isConditionalExpression(use.parent) && use.parent.condition !== use)
+        )
+          use = use.parent;
+
+        return (
+          (use.parent === fn && ts.isArrowFunction(fn) && fn.body === use) ||
+          (ts.isReturnStatement(use.parent) && findFunction(use.parent) === fn) ||
+          (primitiveUse(node) && !handedToHasInstance(node, checker))
+        );
+      });
+    };
+
+    return fn.parameters.some(
+      (parameter) =>
+        parameter.dotDotDotToken !== undefined ||
+        !ts.isIdentifier(parameter.name) ||
+        (!onlyGivenBack(parameter.name) && storesProjectValue(parameter.name, ctx, seen)),
+    );
+  });
+}
+
+/** The function a node is directly in. */
+function findFunction(node: ts.Node): ts.Node | undefined {
+  return ts.findAncestor(
+    node.parent,
+    (ancestor) => isFunctionLike(ancestor) || ts.isConstructorDeclaration(ancestor),
+  );
 }
 
 /** Whether a call is of a given function of the standard library (`JSON.stringify`), not of one named alike. */
@@ -14446,7 +14547,8 @@ function literalHandedToLibrary(
     inertLiteral(literal, container, ctx) &&
     (call.arguments ?? []).every(
       (argument) => argument === literal || !mayBeProjectValue(argument, ctx, seen),
-    )
+    ) &&
+    !(ts.isCallExpression(call) && callbackMayKeep(call, literal, ctx, seen))
   );
 }
 
