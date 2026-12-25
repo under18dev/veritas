@@ -13328,6 +13328,41 @@ function identifierMayBeProject(identifier: ts.Identifier, ctx: Ctx, seen: Set<t
     if (seen.has(declaration)) return false;
     seen.add(declaration);
 
+    return boundValueMayBeProject(declaration) || storedThrough(declaration);
+  });
+
+  /**
+   * Whether a binding of the test files may be given project code after it is bound, whatever it was bound to: a
+   * member written, a method called with some, or escaping (see `storesProjectValue`). Any binding counts, a loop
+   * variable, a parameter, a `catch` binding or a destructured name too; a function written in place is judged by
+   * what it names.
+   */
+  function storedThrough(declaration: ts.Declaration): boolean {
+    const name = ts.getNameOfDeclaration(declaration);
+
+    if (!name || !ts.isIdentifier(name)) return false;
+
+    if (
+      !ts.isVariableDeclaration(declaration) &&
+      !ts.isParameter(declaration) &&
+      !ts.isBindingElement(declaration)
+    )
+      return false;
+    const initializer = (declaration as ts.VariableDeclaration).initializer;
+
+    if (initializer && isFunction(skipValueWrappers(initializer))) return false;
+
+    // A primitive holds nothing (`test.each(['a', 'b'])('%s', (value) => …)` with every row a primitive).
+    if (primitiveType(checker.getTypeAtLocation(name))) return false;
+    const rows = ts.isParameter(declaration) ? tableRows(declaration) : undefined;
+
+    if (rows?.every((row) => tableOfPrimitives(row, checker))) return false;
+
+    return storesProjectValue(name, ctx, seen);
+  }
+
+  /** Whether what a binding of the test files is bound to may be project code. */
+  function boundValueMayBeProject(declaration: ts.Declaration): boolean {
     // What the runner hands a test, suite or hook callback (a context, `done`): not project code. How a context is
     // used is judged by the context rules (see `handsContextToMixedCallback`).
     if (ts.isParameter(declaration)) {
@@ -13355,21 +13390,27 @@ function identifierMayBeProject(identifier: ts.Identifier, ctx: Ctx, seen: Set<t
 
       if (!declaration.initializer || !(constant || neverReassigned(declaration, checker))) return true;
 
-      return (
-        mayBeProjectValue(declaration.initializer, ctx, seen) ||
-        // A container (made here, by a factory, or read from somewhere) may be given project code later. A function
-        // written here is judged by what it names.
-        (ts.isIdentifier(declaration.name) &&
-          !isFunction(skipValueWrappers(declaration.initializer)) &&
-          storesProjectValue(declaration.name, ctx, seen))
-      );
+      // What it may be given later is followed for every binding (see `storedThrough`).
+      return mayBeProjectValue(declaration.initializer, ctx, seen);
     }
 
     if (ts.isFunctionDeclaration(declaration) || ts.isClassDeclaration(declaration))
       return namesProjectValue(declaration, ctx, seen);
 
     return !ts.isEnumDeclaration(declaration);
-  });
+  }
+}
+
+/** Whether a table holds only primitives: an array literal of primitive-typed values, or a primitive itself. */
+function tableOfPrimitives(table: ts.Expression, checker: ts.TypeChecker): boolean {
+  const value = skipValueWrappers(table);
+
+  if (ts.isArrayLiteralExpression(value))
+    return value.elements.every(
+      (element) => !ts.isSpreadElement(element) && primitiveType(checker.getTypeAtLocation(element)),
+    );
+
+  return primitiveType(checker.getTypeAtLocation(value));
 }
 
 /**
@@ -13433,6 +13474,9 @@ function storesProjectValue(
     )
       // Or handed to project code, or to a local function naming any, which may put project code in it.
       return handed(parent) || calleeMayStore(parent, chain as ts.Expression, ctx, seen);
+
+    // A primitive member read out of it (`const alg = tc.alg`) takes nothing of the container with it.
+    if (chain !== node && primitiveType(checker.getTypeAtLocation(chain))) return false;
 
     // Put in a literal handed straight to the standard library or a package with no project code
     // (`new Request(url, { body })`): nothing there puts project code in it.

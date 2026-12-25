@@ -2649,4 +2649,33 @@ describe('test contexts and ordinary helpers', () => {
 
     expect(byName(tests, 'checked against Function').targetCalls.some((call) => call.asserted)).toBe(true);
   });
+
+  it('follows member writes to any binding, a loop variable, a table row or a catch binding too', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/bindings.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        function check(o) { expect(o.price(1)).toBe(2); }
+        test('loop variable', () => {
+          for (const holder of [{}] as any[]) { holder.svc = svc; check(holder.svc); }
+        });
+        test('destructured loop variable', () => {
+          for (const { box } of [{ box: {} as any }]) { box.svc = svc; check(box.svc); }
+        });
+        test.each([{} as any])('table row', (row) => { row.svc = svc; check(row.svc); });
+        test('catch binding', () => {
+          try { throw {}; } catch (error: any) { error.svc = svc; check(error.svc); }
+        });
+        test('plain loop', () => {
+          for (const tc of [{ n: 1 }] as any[]) { tc.m = 2; check(tc.m); }
+        });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of ['loop variable', 'destructured loop variable', 'table row', 'catch binding'])
+      expect(byName(tests, name).suspicions, name).toContain('opaque_call');
+    expect(byName(tests, 'plain loop').suspicions).not.toContain('opaque_call');
+  });
 });
