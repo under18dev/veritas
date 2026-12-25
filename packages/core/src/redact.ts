@@ -157,24 +157,40 @@ export function withoutCutSecretValue(
   // What is removed reaches over every whole value it would cut into (`API_TOKEN` ending where `DB_SECRET`'s start
   // crosses the cut), and on over any that reaches into in turn: a value cut in part is no longer found whole.
   const whole = secrets.flatMap((value) => occurrences(text, value));
-  let start = cut === 'end' ? text.length - longest : 0;
-  let end = cut === 'end' ? text.length : longest;
-  let grown = true;
 
-  while (grown) {
-    grown = false;
+  return cut === 'end'
+    ? text.slice(0, widenedStart(whole, text.length - longest))
+    : text.slice(widenedEnd(whole, longest));
+}
 
-    for (const [from, to] of whole)
-      if (from < start && to > start) {
-        start = from;
-        grown = true;
-      } else if (to > end && from < end) {
-        end = to;
-        grown = true;
-      }
+/**
+ * Where a span that ends the text starts once widened over every occurrence crossing its start, and on over any
+ * crossing the start that one gives. In one pass from the occurrence that ends last: one that ends at or before the
+ * start cannot cross it, nor can any after it, as the start only moves left.
+ */
+function widenedStart(found: [number, number][], from: number): number {
+  let start = from;
+
+  for (const [at, to] of [...found].sort((a, b) => b[1] - a[1])) {
+    if (to <= start) break;
+
+    if (at < start) start = at;
   }
 
-  return `${text.slice(0, start)}${text.slice(end)}`;
+  return start;
+}
+
+/** Where a span that starts the text ends once widened as `widenedStart` widens one at the other end. */
+function widenedEnd(found: [number, number][], from: number): number {
+  let end = from;
+
+  for (const [at, to] of [...found].sort((a, b) => a[0] - b[0])) {
+    if (at >= end) break;
+
+    if (to > end) end = to;
+  }
+
+  return end;
 }
 
 /** Where `value` occurs in `text`, each as its start and end. */

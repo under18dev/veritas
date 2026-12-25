@@ -14,6 +14,7 @@ import {
   runProjectTests,
   STDERR_TAIL_CHARS,
   traceCollector,
+  withoutCutSecretValue,
   withRunContext,
 } from '../src/index.js';
 
@@ -599,5 +600,34 @@ describe('output past maxOutputBytes', () => {
         if (previous[name] === undefined) delete process.env[name];
         else process.env[name] = previous[name];
     }
+  });
+
+  it('widens what is removed at a cut over whole values transitively, whatever order the values come in', () => {
+    // Listed so that one pass in this order meets APP_CREDENTIAL before API_TOKEN has moved the edge into it.
+    const env = {
+      APP_CREDENTIAL: 'start0 xx9 one1',
+      API_TOKEN: 'one1 two2 password=foobar three3 bridge',
+      DB_SECRET: 'bridge next remaining',
+    };
+
+    expect(
+      withoutCutSecretValue('keep me start0 xx9 one1 two2 password=foobar three3 bridge next', 'end', env),
+    ).toBe('keep me ');
+    expect(
+      withoutCutSecretValue('next bridge three3 password=foobar two2 one1 xx9 start0 keep', 'start', {
+        APP_CREDENTIAL: 'one1 xx9 start0',
+        API_TOKEN: 'bridge three3 password=foobar two2 one1',
+        DB_SECRET: 'remaining next bridge',
+      }),
+    ).toBe(' keep');
+  });
+
+  it('widens what is removed at a cut in time linear in the overlapping values', () => {
+    const started = performance.now();
+
+    for (const cut of ['end', 'start'] as const)
+      expect(withoutCutSecretValue('a'.repeat(1_000_000), cut, { API_TOKEN: 'aaaaaaaa' })).toBe('');
+    // Linear work takes well under a tenth of this on a slow runner; the rescanning loop took seconds at 64k.
+    expect(performance.now() - started).toBeLessThan(2000);
   });
 });
