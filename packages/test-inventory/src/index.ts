@@ -11349,7 +11349,9 @@ function globalCodeFromString(
 ): boolean {
   const dynamic = (name: string | undefined) => name === 'Function' || name === 'eval';
 
-  if (!ts.isIdentifier(node)) return dynamic(memberName(node)) && globalObject(node.expression);
+  // `globalThis.Function`, `window['eval']`: the same, also only checked against (`typeof globalThis.Function`).
+  if (!ts.isIdentifier(node))
+    return dynamic(memberName(node)) && globalObject(node.expression) && !comparedOnly(node);
 
   if (!dynamic(node.text) || inTypePosition(node)) return false;
   const parent = node.parent;
@@ -16272,10 +16274,14 @@ function isExpectCall(node: ts.CallExpression): boolean {
   // A global the file may have rebound in a way not followed (the global object handed on): not known.
   if (globalMaybeRebound(root)) return false;
 
-  // The runner's global or import of that name; a local of the same name (`const expect = fake`, a parameter, a
-  // `catch` binding) is not.
+  // The runner's global or import of that name, or a fixed local standing for it (`const check = expect`,
+  // `const { expect: check } = runner`); a local of the same name (`const expect = fake`, a parameter, a `catch`
+  // binding) is not.
+  const name = runner.expect.has(root.text) || runner.typeLevel.has(root.text) ? root.text : boundAs(root);
+
   if (
-    (runner.expect.has(root.text) || runner.typeLevel.has(root.text)) &&
+    name !== undefined &&
+    (runner.expect.has(name) || runner.typeLevel.has(name)) &&
     assertionBinding(root) === 'runner'
   )
     return true;
@@ -16284,6 +16290,103 @@ function isExpectCall(node: ts.CallExpression): boolean {
   const destructured = runnerChecker ? contextMemberPath(root, runnerChecker) : undefined;
 
   return destructured?.length === 1 && runner.expect.has(destructured[0] as string);
+}
+
+/**
+ * The name a fixed local stands for: the name a `const` alias holds (`const check = expect`), or the member a
+ * destructuring takes (`const { expect: check } = runner`). Undefined for anything else.
+ */
+function boundAs(identifier: ts.Identifier): string | undefined {
+  const declaration = runnerChecker?.getSymbolAtLocation(identifier)?.valueDeclaration;
+  const declared = declaration && ts.getNameOfDeclaration(declaration);
+
+  if (
+    !declaration ||
+    !runnerChecker ||
+    !declared ||
+    !ts.isIdentifier(declared) ||
+    !bindingFixed(declared, runnerChecker)
+  )
+    return undefined;
+
+  if (ts.isVariableDeclaration(declaration) && declaration.initializer) {
+    const value = skipValueWrappers(declaration.initializer);
+
+    return ts.isIdentifier(value) ? value.text : undefined;
+  }
+
+  if (
+    ts.isBindingElement(declaration) &&
+    ts.isObjectBindingPattern(declaration.parent) &&
+    !declaration.dotDotDotToken
+  ) {
+    const key = declaration.propertyName ?? declaration.name;
+
+    return ts.isIdentifier(key) || ts.isStringLiteralLike(key) ? key.text : undefined;
+  }
+
+  return undefined;
+}
+
+/**
+ * The member of a package's namespace a destructured name takes (`const { expect } = runner` with
+ * `import * as runner from 'vitest'`, also through a `const` alias of the namespace): `runner` when the member is one
+ * of the runner's assertion names and the name is never written again, `unknown` when the namespace or the member is
+ * not shown to be such, and undefined when what is destructured is not a namespace import at all (a local object).
+ */
+function namespaceMember(declaration: ts.BindingElement, depth = 0): 'runner' | 'unknown' | undefined {
+  const holder = declaration.parent.parent;
+
+  if (
+    !ts.isObjectBindingPattern(declaration.parent) ||
+    declaration.dotDotDotToken ||
+    !ts.isVariableDeclaration(holder) ||
+    !holder.initializer
+  )
+    return undefined;
+  const source = skipValueWrappers(holder.initializer);
+
+  if (!ts.isIdentifier(source) || runnerChecker === undefined) return undefined;
+  const namespace = (identifier: ts.Identifier, level: number): 'package' | 'other' | undefined => {
+    const target = runnerChecker?.getSymbolAtLocation(identifier)?.declarations?.[0];
+
+    if (target && ts.isNamespaceImport(target)) {
+      const from = ts.findAncestor(target, ts.isImportDeclaration);
+
+      return from && ts.isStringLiteral(from.moduleSpecifier) && !/^[./]/.test(from.moduleSpecifier.text)
+        ? 'package'
+        : 'other';
+    }
+
+    if (
+      target &&
+      ts.isVariableDeclaration(target) &&
+      target.initializer &&
+      ts.isIdentifier(skipValueWrappers(target.initializer)) &&
+      (ts.getCombinedNodeFlags(target) & ts.NodeFlags.Const) !== 0
+    )
+      return level < ALIAS_DEPTH
+        ? namespace(skipValueWrappers(target.initializer) as ts.Identifier, level + 1)
+        : 'other';
+
+    return undefined;
+  };
+  const kind = namespace(source, depth);
+
+  if (kind === undefined) return undefined;
+  const key = declaration.propertyName ?? declaration.name;
+  const member = ts.isIdentifier(key) || ts.isStringLiteralLike(key) ? key.text : undefined;
+  const fixed = ts.isIdentifier(declaration.name) && bindingFixed(declaration.name, runnerChecker);
+
+  return kind === 'package' &&
+    fixed &&
+    member !== undefined &&
+    (runner.expect.has(member) ||
+      runner.typeLevel.has(member) ||
+      runner.assertObjects.has(member) ||
+      member === 'assert')
+    ? 'runner'
+    : 'unknown';
 }
 
 /**
@@ -16354,6 +16457,14 @@ function assertionBinding(identifier: ts.Identifier, depth = 0): 'runner' | 'loc
         // A global or an import the runner's only by its own name (`const expect = runnerExpect`): an alias of any
         // other global or package function (`const assert = setTimeout`, `const expect = spy`) is not known to assert.
         if (target === 'unknown' || !assertionName(aliased)) unknown = true;
+        continue;
+      }
+
+      // `const { expect } = runner` with `import * as runner from 'vitest'`: as the same import.
+      const member = ts.isBindingElement(declaration) ? namespaceMember(declaration) : undefined;
+
+      if (member !== undefined) {
+        if (member === 'unknown') unknown = true;
         continue;
       }
 

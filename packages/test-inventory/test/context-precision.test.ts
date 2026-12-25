@@ -2928,4 +2928,69 @@ describe('test contexts and ordinary helpers', () => {
     }
     expect(asserted('plain global expect')).toBe(true);
   });
+
+  it('reads an expect destructured from the runner namespace, or a const alias of it, as the runner', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/namespace.test.ts': `
+        import * as runner from 'vitest';
+        import { svc } from '../src/svc';
+        const { expect, test } = runner;
+        test('namespace member', () => { expect(svc.price(1)).toBe(2); });
+      `,
+      'test/renamed.test.ts': `
+        import * as runner from 'vitest';
+        import { svc } from '../src/svc';
+        const ns = runner;
+        const { expect: check, test } = ns;
+        test('renamed namespace member', () => { check(svc.price(1)).toBe(2); });
+      `,
+      'test/fake.test.ts': `
+        import { test } from 'vitest';
+        import { svc } from '../src/svc';
+        const fakeNamespace: any = { expect: () => ({ toBe() {} }) };
+        const { expect } = fakeNamespace;
+        test('fake namespace', () => { expect(svc.price(1)).toBe(2); });
+      `,
+      'test/written.test.ts': `
+        import * as runner from 'vitest';
+        import { svc } from '../src/svc';
+        let { expect } = runner as any;
+        expect = () => ({ toBe() {} });
+        runner.test('written member', () => { expect(svc.price(1)).toBe(2); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+    const asserted = (name: string) => byName(tests, name).targetCalls.some((call) => call.asserted);
+
+    for (const name of ['namespace member', 'renamed namespace member'])
+      expect(asserted(name), name).toBe(true);
+    for (const name of ['fake namespace', 'written member']) expect(asserted(name), name).toBe(false);
+  });
+
+  it('credits a const alias of the global expect, and checks of a global object member do not escape', () => {
+    const body = (name: string) =>
+      `test('${name}', () => { expect(require('../src/svc').value(1)).toBe(2); });`;
+    const root = tempProject({
+      'src/svc.js': 'exports.value = (n) => n + 1;\n',
+      'test/alias.test.js': `test('alias of the global expect', () => { const check = expect; check(require('../src/svc').value(1)).toBe(2); });`,
+      'test/typeof.test.js': `test('typeof globalThis.Function', () => { expect(typeof globalThis.Function).toBe('function'); expect(require('../src/svc').value(1)).toBe(2); });`,
+      'test/element.test.js': `test('compared globalThis eval', () => { expect(globalThis['eval'] === eval).toBe(true); expect(require('../src/svc').value(1)).toBe(2); });`,
+      'test/called.test.js': `globalThis.Function('return 1')();\n${body('called globalThis.Function')}`,
+    });
+    const { tests } = inventoryTests({
+      recognition: jest.recognition,
+      root,
+      config: VeritasConfig.parse({ analysis: { testInclude: ['test/*.test.js'] } }),
+    });
+    const asserted = (name: string) => byName(tests, name).targetCalls.some((call) => call.asserted);
+
+    for (const name of [
+      'alias of the global expect',
+      'typeof globalThis.Function',
+      'compared globalThis eval',
+    ])
+      expect(asserted(name), name).toBe(true);
+    expect(asserted('called globalThis.Function')).toBe(false);
+  });
 });
