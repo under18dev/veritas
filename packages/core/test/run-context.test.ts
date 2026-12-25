@@ -303,8 +303,8 @@ describe('output past maxOutputBytes', () => {
     const r = await run("process.stderr.write('x '.repeat(750) + 'END')");
 
     expect(r.stderr).toBe('x '.repeat(500));
-    // The word at the cut is dropped from the head, and the first three words from the tail.
-    expect(r.stderrTail).toBe(` ${'x '.repeat(247)}END`);
+    // The word at the cut is dropped from the head, and the first four words from the tail.
+    expect(r.stderrTail).toBe(` ${'x '.repeat(246)}END`);
   });
 
   it('leaves no part of a token cut at the limit', async () => {
@@ -339,15 +339,15 @@ describe('output past maxOutputBytes', () => {
 
     expect(r.stdout).toBe(`${'a'.repeat(997)} `);
     expect(r.stderr).toBe(`${'a'.repeat(997)} `);
-    expect(r.stderrTail).toBe(' z Z');
+    expect(r.stderrTail).toBe(' Z');
   });
 
   it('drops the part of a secret environment value at either cut, spaces and all', () => {
-    const env = { API_TOKEN: 'hunter2 secret value is long' };
+    const env = { API_TOKEN: 'hunter2 secret value is very long here' };
 
     expect(redactCutEnd('before hunter2 secret valu', env)).toBe('before ');
-    expect(redactCutStart('cret value is long after more words', env)).toBe(' after more words');
-    expect(redactCutStart('alue is long after more words', env)).toBe(' after more words');
+    expect(redactCutStart('cret value is very long here after', env)).toBe(' after');
+    expect(redactCutStart('alue is very long here and more words', env)).toBe(' and more words');
   });
 
   it('leaves no value at the tail whose key the cut left in the head', async () => {
@@ -359,6 +359,8 @@ describe('output past maxOutputBytes', () => {
       ['password', ': hunter22 x y z'],
       ['Authorization: Bearer', ` ${token} x y z`],
       ['Authorization', `: Bearer ${token} x y z`],
+      // Cut inside the key, with the separator apart from it.
+      ['Author', `ization : Bearer ${token} x y z`],
     ];
 
     for (const [head, rest] of cases) {

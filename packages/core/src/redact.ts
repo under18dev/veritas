@@ -104,10 +104,12 @@ export function redactCutEnd(text: string, env: NodeJS.ProcessEnv = process.env)
 }
 
 /**
- * Words a value may come after its key by, in the patterns above: the separator, the scheme and the value itself
- * (`Authorization` | `: Bearer abcd…`, `password` | `: hunter22`, `Bearer` | ` abcd…`).
+ * Words a tail cut after or inside a key may start with up to and with its value, in the patterns above: the rest of
+ * a key cut mid-word, the separator (which may stand apart from the key), the scheme and the value itself
+ * (`Author` | `ization : Bearer abcd…`, `Authorization` | `: Bearer abcd…`, `password` | `: hunter22`,
+ * `Bearer` | ` abcd…`).
  */
-const KEYED_VALUE_WORDS = 3;
+const KEYED_VALUE_WORDS = 4;
 
 /**
  * Text that was cut short at its start (the last part of output kept), made safe to redact as `redactCutEnd` does at
