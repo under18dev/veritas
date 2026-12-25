@@ -4284,4 +4284,35 @@ describe('test contexts and ordinary helpers', () => {
     expect.soft(byName(tests, 'replacer keeping values').suspicions).toContain('opaque_call');
     expect.soft(byName(tests, 'replacer only passing values').suspicions).not.toContain('opaque_call');
   });
+
+  it('follows a member handed to a local function or a method called on it before taking its descriptors as fixed', () => {
+    const root = tempProject({
+      'src/svc.ts': `${SERVICE}export function install(h: any) { Object.defineProperty(h, 'n', { get: () => svc.price(1) }); }\n`,
+      'test/descriptor-uses.test.ts': `
+        import { expect, test } from 'vitest';
+        import { install as projectInstall, svc } from '../src/svc';
+        function check(o) { expect(o.n).toBe(2); }
+        function install(o) { projectInstall(o); }
+        function read(o) { return o.n + 1; }
+        const handed = { holder: { n: 1 }, svc };
+        install(handed.holder);
+        const readOnly = { holder: { n: 1 }, svc };
+        read(readOnly.holder);
+        const wired = { inner: { n: 1, wire() { projectInstall(this); } }, svc };
+        wired.inner.wire();
+        const quiet = { inner: { n: 1, bump() { this.n = 2; } }, svc };
+        quiet.inner.bump();
+        test('member handed on by a local function', () => { check(handed.holder); });
+        test('member read by a local function', () => { check(readOnly.holder); });
+        test('method handing its this on', () => { check(wired.inner); });
+        test('method keeping its this', () => { check(quiet.inner); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of ['member handed on by a local function', 'method handing its this on'])
+      expect.soft(byName(tests, name).suspicions, name).toContain('opaque_call');
+    for (const name of ['member read by a local function', 'method keeping its this'])
+      expect.soft(byName(tests, name).suspicions, name).not.toContain('opaque_call');
+  });
 });

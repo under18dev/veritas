@@ -13583,7 +13583,8 @@ function descriptorsFixed(expression: ts.Expression, ctx: Ctx): boolean {
     }
     const parent = use.parent;
 
-    // Handed to a function of the test files, which may only use it as below or hand it on (judged where it does).
+    // Handed to a function of the test files whose parameter it lands on hands it nowhere it may be redefined: not to
+    // project code, a package or a call not known, nor aliased or stored (see `calleeMayStore`).
     if (ts.isCallExpression(parent) && parent.arguments.some((argument) => argument === use)) {
       const callee = skipParens(parent.expression);
       const target = ts.isIdentifier(callee)
@@ -13600,17 +13601,22 @@ function descriptorsFixed(expression: ts.Expression, ctx: Ctx): boolean {
           isFunctionLike(fn) &&
           !ctx.projectSet.has(path.resolve(fn.getSourceFile().fileName)) &&
           !fn.getSourceFile().isDeclarationFile &&
-          !DESCRIPTOR_TEXT.test(fn.getSourceFile().text))
+          !DESCRIPTOR_TEXT.test(fn.getSourceFile().text) &&
+          !calleeMayStore(parent, use as ts.Expression, ctx, new Set()))
       );
     }
 
     if (!member) return false;
 
-    // A member read, written or called: a method called, a member written, a primitive read or a read only as a
-    // value. One that is an object, handed to project code or a package (`svc.install(box.holder)`), aliased or stored,
-    // may have its properties redefined there.
+    // A member read, written or called: a method of a primitive, or one of an object literal of the test files that
+    // hands its `this` nowhere, called; a member written; a primitive read or a read only as a value. One that is an
+    // object, handed to project code or a package (`svc.install(box.holder)`), aliased or stored, or any other method
+    // called, may have its properties redefined there.
     return (
-      (ts.isCallExpression(parent) && parent.expression === use) ||
+      (ts.isCallExpression(parent) &&
+        parent.expression === use &&
+        (ts.isPropertyAccessExpression(use) || ts.isElementAccessExpression(use)) &&
+        (primitiveType(checker.getTypeAtLocation(use.expression)) || literalMethodKeepsThis(use, ctx))) ||
       (ts.isBinaryExpression(parent) &&
         parent.left === use &&
         parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
@@ -13619,6 +13625,80 @@ function descriptorsFixed(expression: ts.Expression, ctx: Ctx): boolean {
       (primitiveUse(use) && !handedToHasInstance(use, checker))
     );
   });
+}
+
+/**
+ * Whether a method called (`box.inner.wire()`) is a function written in an object literal of the test files that hands
+ * its `this` nowhere: it reads `arguments` not, and uses `this` only to read a primitive member or write a member.
+ */
+function literalMethodKeepsThis(
+  access: ts.PropertyAccessExpression | ts.ElementAccessExpression,
+  ctx: Ctx,
+): boolean {
+  const { checker } = ctx;
+  const key = ts.isPropertyAccessExpression(access) ? access.name : access.argumentExpression;
+  const declarations = checker.getSymbolAtLocation(key)?.declarations ?? [];
+
+  return (
+    declarations.length > 0 &&
+    declarations.every((declaration) => {
+      const fn = ts.isPropertyAssignment(declaration)
+        ? skipValueWrappers(declaration.initializer)
+        : ts.isMethodDeclaration(declaration)
+          ? declaration
+          : undefined;
+
+      if (
+        fn === undefined ||
+        !(ts.isMethodDeclaration(fn) || ts.isFunctionExpression(fn)) ||
+        !ts.isObjectLiteralExpression(declaration.parent) ||
+        ctx.projectSet.has(path.resolve(fn.getSourceFile().fileName)) ||
+        fn.getSourceFile().isDeclarationFile ||
+        readsArguments(fn)
+      )
+        return false;
+
+      return descendants(fn).every((node) => {
+        if (node.kind !== ts.SyntaxKind.ThisKeyword) return true;
+
+        // A `this` of a function nested in it is that function's own.
+        if (findThisOwner(node) !== fn) return true;
+        let use: ts.Node = node;
+
+        while (valueWrapper(use.parent)) use = use.parent;
+        const parent = use.parent;
+
+        if (
+          !(ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) ||
+          parent.expression !== use
+        )
+          return false;
+        const outer = parent.parent;
+
+        return (
+          (ts.isBinaryExpression(outer) &&
+            outer.left === parent &&
+            outer.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+            outer.operatorToken.kind <= ts.SyntaxKind.LastAssignment) ||
+          primitiveType(checker.getTypeAtLocation(parent))
+        );
+      });
+    })
+  );
+}
+
+/** The function whose `this` a `this` is: the nearest enclosing one that is not an arrow. */
+function findThisOwner(node: ts.Node): ts.Node | undefined {
+  return ts.findAncestor(
+    node.parent,
+    (ancestor) =>
+      (isFunctionLike(ancestor) && !ts.isArrowFunction(ancestor)) ||
+      ts.isGetAccessorDeclaration(ancestor) ||
+      ts.isSetAccessorDeclaration(ancestor) ||
+      ts.isConstructorDeclaration(ancestor) ||
+      ts.isClassDeclaration(ancestor) ||
+      ts.isClassExpression(ancestor),
+  );
 }
 
 /** Text of a file that may define or redefine properties, or replace a prototype. */
