@@ -398,4 +398,27 @@ describe('output past maxOutputBytes', () => {
       expect.soft(r.stderrTail ?? '', rest).not.toContain(secret);
     }
   });
+
+  it('redacts the rest of a private key body at the start of the tail when its end never came', async () => {
+    const lines = `${'Q'.repeat(64)}\n`.repeat(6);
+    const cases: [string, string][] = [
+      // The head cut falls between the BEGIN line and the body.
+      ['', `${lines}`],
+      // The head cut falls inside the BEGIN line, which the tail starts with the rest of.
+      ['-----BEGIN', ` RSA PRIVATE KEY-----\n${lines}`],
+    ];
+
+    for (const [head, rest] of cases) {
+      const before = `${'a '.repeat(500 - Math.ceil(head.length / 2))}${head}`.slice(0, 1000);
+      const r = await run(`process.stderr.write(${JSON.stringify(before + rest)})`);
+
+      expect.soft(r.stderrTail ?? '', head || 'body').not.toContain('QQQQ');
+    }
+  });
+
+  it('keeps the later words of a tail that starts with ordinary words', async () => {
+    const r = await run("process.stderr.write('a '.repeat(500) + 'one two three four five six seven')");
+
+    expect(r.stderrTail).toBe(' five six seven');
+  });
 });

@@ -116,14 +116,18 @@ const KEYED_VALUE_WORDS = 4;
  * the other end. A pattern that needs its key (`password: …`, `Authorization: Bearer …`) does not match a value whose
  * key was cut off, so the first words are dropped, as many as may follow a key up to its value, whether or not the
  * cut fell between words; so is the start of any secret environment value it then starts with. The body of a private
- * key block whose start was cut off is replaced through its end.
+ * key block whose start was cut off is replaced through its end, or, when its end did not come either, as far as its
+ * lines go (see `keyBodyLines`).
  */
 export function redactCutStart(text: string, env: NodeJS.ProcessEnv = process.env): string {
   const end = KEY_END.exec(text);
+  const body = keyBodyLines(text);
   let out =
     end !== null && !KEY_BEGIN.test(text.slice(0, end.index))
       ? `${REDACTED}${text.slice(end.index + end[0].length)}`
-      : text.replace(new RegExp(`^\\s*\\S+(?:\\s+\\S+){0,${KEYED_VALUE_WORDS - 1}}`), '');
+      : body > 0
+        ? `${REDACTED}${text.slice(body)}`
+        : text.replace(new RegExp(`^\\s*\\S+(?:\\s+\\S+){0,${KEYED_VALUE_WORDS - 1}}`), '');
 
   for (const value of secretValues(env))
     for (let length = Math.min(value.length - 1, out.length); length > 0; length--)
@@ -133,6 +137,28 @@ export function redactCutStart(text: string, env: NodeJS.ProcessEnv = process.en
       }
 
   return out;
+}
+
+/** A line of a PEM block between its BEGIN and END lines: base64, a header (`Proc-Type: 4,ENCRYPTED`) or blank. */
+const KEY_BODY_LINE = /^(?:[A-Za-z0-9+/=]*|[A-Za-z-]+: .*)\r?$/;
+/** A base64 line long enough to be part of a key body rather than a word. */
+const KEY_BASE64_LINE = /^[A-Za-z0-9+/=]{16,}\r?$/;
+
+/**
+ * How many characters at the start of text cut inside a private key block are the rest of its body: the line the cut
+ * fell in, and the lines after it that a PEM block's body may hold, when the first of them, or any after it, is
+ * base64 of a key's line length. 0 when the text does not start so; then it is redacted as any other cut text.
+ */
+function keyBodyLines(text: string): number {
+  const lines = text.split('\n');
+  let count = 1;
+
+  while (count < lines.length && KEY_BODY_LINE.test(lines[count] as string)) count++;
+  const run = lines.slice(0, count);
+
+  if (!run.some((line, index) => KEY_BASE64_LINE.test(index === 0 ? line.trim() : line))) return 0;
+
+  return run.join('\n').length;
 }
 
 /**
