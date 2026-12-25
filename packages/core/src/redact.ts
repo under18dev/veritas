@@ -104,12 +104,24 @@ export function redactCutEnd(text: string, env: NodeJS.ProcessEnv = process.env)
 }
 
 /**
+ * Words a value may come after its key by, in the patterns above: the separator, the scheme and the value itself
+ * (`Authorization` | `: Bearer abcd…`, `password` | `: hunter22`, `Bearer` | ` abcd…`).
+ */
+const KEYED_VALUE_WORDS = 3;
+
+/**
  * Text that was cut short at its start (the last part of output kept), made safe to redact as `redactCutEnd` does at
- * the other end: the word at the cut is dropped, so is the start of any secret environment value it starts with, and
- * the body of a private key block whose start was cut off is replaced through its end.
+ * the other end. A pattern that needs its key (`password: …`, `Authorization: Bearer …`) does not match a value whose
+ * key was cut off, so the first words are dropped, as many as may follow a key up to its value, whether or not the
+ * cut fell between words; so is the start of any secret environment value it then starts with. The body of a private
+ * key block whose start was cut off is replaced through its end.
  */
 export function redactCutStart(text: string, env: NodeJS.ProcessEnv = process.env): string {
-  let out = text.replace(/^\S+/, '');
+  const end = KEY_END.exec(text);
+  let out =
+    end !== null && !KEY_BEGIN.test(text.slice(0, end.index))
+      ? `${REDACTED}${text.slice(end.index + end[0].length)}`
+      : text.replace(new RegExp(`^\\s*\\S+(?:\\s+\\S+){0,${KEYED_VALUE_WORDS - 1}}`), '');
 
   for (const value of secretValues(env))
     for (let length = Math.min(value.length - 1, out.length); length > 0; length--)
@@ -117,10 +129,6 @@ export function redactCutStart(text: string, env: NodeJS.ProcessEnv = process.en
         out = out.slice(length);
         break;
       }
-  const end = KEY_END.exec(out);
-
-  if (end !== null && !KEY_BEGIN.test(out.slice(0, end.index)))
-    out = `${REDACTED}${out.slice(end.index + end[0].length)}`;
 
   return out;
 }
