@@ -75,6 +75,56 @@ export function redact(text: string, env: NodeJS.ProcessEnv = process.env): stri
   return redactWith(text, secretValues(env));
 }
 
+/** The start of a PEM private key block, and its end, as the private key pattern above matches them. */
+const KEY_BEGIN = /-----BEGIN [A-Z ]*PRIVATE KEY-----/;
+const KEY_END = /-----END [A-Z ]*PRIVATE KEY-----/;
+
+/**
+ * Text that was cut short at its end (output kept only up to a limit), made safe to redact: the patterns above match
+ * whole secrets only, so a secret cut in the middle would survive in part. The word at the cut is dropped (a token or
+ * a value may run on past it), so is the end of any secret environment value it ends with (a value may hold spaces),
+ * and a private key block whose end was cut off is replaced from its start. Over-redacts rather than lets a part
+ * through; the result is still to be redacted as a whole.
+ */
+export function redactCutEnd(text: string, env: NodeJS.ProcessEnv = process.env): string {
+  let out = text.replace(/\S+$/, '');
+
+  for (const value of secretValues(env))
+    for (let length = Math.min(value.length - 1, out.length); length > 0; length--)
+      if (out.endsWith(value.slice(0, length))) {
+        out = out.slice(0, out.length - length);
+        break;
+      }
+  const begin = [...out.matchAll(new RegExp(KEY_BEGIN.source, 'g'))].at(-1);
+
+  if (begin?.index !== undefined && !KEY_END.test(out.slice(begin.index)))
+    out = `${out.slice(0, begin.index)}${REDACTED}`;
+
+  return out;
+}
+
+/**
+ * Text that was cut short at its start (the last part of output kept), made safe to redact as `redactCutEnd` does at
+ * the other end: the word at the cut is dropped, so is the start of any secret environment value it starts with, and
+ * the body of a private key block whose start was cut off is replaced through its end.
+ */
+export function redactCutStart(text: string, env: NodeJS.ProcessEnv = process.env): string {
+  let out = text.replace(/^\S+/, '');
+
+  for (const value of secretValues(env))
+    for (let length = Math.min(value.length - 1, out.length); length > 0; length--)
+      if (out.startsWith(value.slice(-length))) {
+        out = out.slice(length);
+        break;
+      }
+  const end = KEY_END.exec(out);
+
+  if (end !== null && !KEY_BEGIN.test(out.slice(0, end.index)))
+    out = `${REDACTED}${out.slice(end.index + end[0].length)}`;
+
+  return out;
+}
+
 /**
  * `redact` with the secret environment values collected once, for code that redacts many strings in one go
  * (reading environment variables on every call is the slow part).

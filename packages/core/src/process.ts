@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
-import { createRedactor, REDACTED, redact, redactArgs } from './redact.js';
+import { createRedactor, REDACTED, redact, redactArgs, redactCutEnd, redactCutStart } from './redact.js';
 import { logEvent, nodeMemoryFlags, outOfMemory, relativeToRoot } from './run-context.js';
 
 export interface CommandResult {
@@ -182,6 +182,9 @@ export function runCommand(
     let stderr = '';
     // UTF-8 bytes kept of each stream, against `max` (a string's length counts UTF-16 units, not bytes).
     const kept = { stdout: 0, stderr: 0 };
+    // Whether a stream has had output left out of its head: from then on the head takes nothing more, so it stays the
+    // start of the output even when a few bytes are left that a later, smaller chunk would fit in.
+    const cut = { stdout: false, stderr: false };
     let stderrTail: string | null = null;
     let timedOut = false;
     let settled = false;
@@ -291,8 +294,10 @@ export function runCommand(
       options.onOutput?.(stream, text);
       // Only what fits in the `max` bytes left is kept, cut between characters; the chunk that crosses the limit is
       // not kept whole.
-      const head = fittingBytes(text, max - kept[stream]);
+      const head = cut[stream] ? '' : fittingBytes(text, max - kept[stream]);
       kept[stream] += Buffer.byteLength(head);
+
+      if (head.length < text.length) cut[stream] = true;
 
       if (stream === 'stdout') stdout += head;
       else {
@@ -341,9 +346,11 @@ export function runCommand(
         args,
         exitCode: null,
         signal: null,
-        stdout: redact(stdout),
-        stderr: redact(stderr),
-        ...(stderrTail === null ? {} : { stderrTail: redact(stderrTail) }),
+        // Where output was cut, a secret running across the cut is dropped in part, which `redact` (matching whole
+        // secrets only) would leave (see `redactCutEnd`).
+        stdout: redact(cut.stdout ? redactCutEnd(stdout) : stdout),
+        stderr: redact(cut.stderr ? redactCutEnd(stderr) : stderr),
+        ...(stderrTail === null ? {} : { stderrTail: redact(redactCutStart(stderrTail)) }),
         durationMs: Date.now() - started,
         timedOut,
         ...result,

@@ -8,6 +8,8 @@ import {
   logEvent,
   nodeMemoryFlags,
   outOfMemory,
+  redactCutEnd,
+  redactCutStart,
   runCommand,
   runProjectTests,
   traceCollector,
@@ -284,22 +286,66 @@ describe('output past maxOutputBytes', () => {
     runCommand(process.execPath, ['-e', script], { cwd: tmp(), timeoutMs: 20_000, maxOutputBytes: 1000 });
 
   it('keeps no more than the limit of a chunk that crosses it', async () => {
-    const r = await run("process.stdout.write('a'.repeat(5000))");
+    const r = await run("process.stdout.write('a '.repeat(2500))");
 
-    expect(r.stdout).toBe('a'.repeat(1000));
+    expect(r.stdout).toBe('a '.repeat(500));
   });
 
   it('counts the limit in UTF-8 bytes and cuts between characters', async () => {
-    const r = await run("process.stdout.write('あ'.repeat(1000))");
+    const r = await run("process.stdout.write('ab' + 'あ '.repeat(500))");
 
     expect(Buffer.byteLength(r.stdout)).toBeLessThanOrEqual(1000);
-    expect(r.stdout).toBe('あ'.repeat(333));
+    expect(r.stdout).toBe(`ab${'あ '.repeat(249)}`);
   });
 
   it('keeps the part of stderr past the limit in stderrTail', async () => {
-    const r = await run("process.stderr.write('x'.repeat(1500) + 'END')");
+    const r = await run("process.stderr.write('x '.repeat(750) + 'END')");
 
-    expect(r.stderr).toBe('x'.repeat(1000));
-    expect(r.stderrTail).toBe(`${'x'.repeat(500)}END`);
+    expect(r.stderr).toBe('x '.repeat(500));
+    // The word at the cut is dropped from both sides.
+    expect(r.stderrTail).toBe(` ${'x '.repeat(249)}END`);
+  });
+
+  it('leaves no part of a token cut at the limit', async () => {
+    const token = `ghp_${'B'.repeat(36)}`;
+    const r = await run(
+      `process.stdout.write('a'.repeat(990) + ' ${token}'); process.stderr.write('a'.repeat(995) + ' ${token} end')`,
+    );
+
+    for (const text of [r.stdout, r.stderr, r.stderrTail ?? ''])
+      for (const part of ['ghp', 'BBBB']) expect(text).not.toContain(part);
+    expect(r.stderrTail).toBe(' end');
+  });
+
+  it('leaves no part of a private key block cut at the limit', async () => {
+    const block =
+      '-----BEGIN RSA PRIVATE KEY-----\\n' + 'M'.repeat(2000) + '\\n-----END RSA PRIVATE KEY-----\\n';
+    const r = await run(
+      `process.stdout.write('x '.repeat(10) + '${block}'); process.stderr.write('x '.repeat(10) + '${block}after')`,
+    );
+
+    for (const text of [r.stdout, r.stderr, r.stderrTail ?? '']) expect(text).not.toContain('MMMM');
+    expect(r.stdout).toContain('[REDACTED]');
+    expect(r.stderrTail).toBe('[REDACTED]\nafter');
+  });
+
+  it('keeps the head the start of the output once a character did not fit', async () => {
+    const r = await run(
+      "const out = process.stdout, err = process.stderr, head = 'a'.repeat(997) + ' b';" +
+        'out.write(head); err.write(head);' +
+        "setTimeout(() => { out.write('あ'); err.write('あ x'); setTimeout(() => { out.write('Z'); err.write(' Z'); }, 50); }, 50);",
+    );
+
+    expect(r.stdout).toBe(`${'a'.repeat(997)} `);
+    expect(r.stderr).toBe(`${'a'.repeat(997)} `);
+    expect(r.stderrTail).toBe(' x Z');
+  });
+
+  it('drops the part of a secret environment value at either cut, spaces and all', () => {
+    const env = { API_TOKEN: 'hunter2 secret value' };
+
+    expect(redactCutEnd('before hunter2 secr', env)).toBe('before ');
+    expect(redactCutStart('cret value after', env)).toBe(' after');
+    expect(redactCutStart('alue after', env)).toBe(' after');
   });
 });
