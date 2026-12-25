@@ -11402,7 +11402,6 @@ function comparedOnly(node: ts.Expression): boolean {
     ].includes(parent.operatorToken.kind);
 
   if (!ts.isCallExpression(parent) || !parent.arguments.some((argument) => argument === use)) return false;
-  // Read by name only: whether the name is the runner's is decided from these writes, which this is part of.
   let root: ts.Expression = parent.expression;
 
   while (
@@ -11412,9 +11411,12 @@ function comparedOnly(node: ts.Expression): boolean {
   )
     root = skipParens(root.expression);
 
+  // The runner's own assertion only (`function assert(f) { f(code) }` is not): resolved by what the name is bound to,
+  // not by whether it was written again, which this is part of deciding.
   return (
     ts.isIdentifier(root) &&
-    (runner.expect.has(root.text) || runner.assertObjects.has(root.text) || root.text === 'assert')
+    (runner.expect.has(root.text) || runner.assertObjects.has(root.text) || root.text === 'assert') &&
+    assertionBinding(root) === 'runner'
   );
 }
 
@@ -11551,8 +11553,7 @@ function symbolWritten(symbol: ts.Symbol, source: ts.SourceFile, checker: ts.Typ
   };
 
   const name = symbol.getName();
-  const written = descendants(source).some((node) => {
-    if (!ts.isIdentifier(node) || node.text !== name) return false;
+  const written = identifiersNamed(source, name).some((node) => {
     // The name of a shorthand property stands for the variable (`({ x } = …)`, `{ x }`).
     const resolved =
       ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
@@ -12470,7 +12471,7 @@ function projectValueCalledThroughParameter(node: Invocation, body: ts.Node, ctx
   let position = 0;
   let exact = true;
 
-  return node.arguments.some((argument) => {
+  const fromArguments = node.arguments.some((argument) => {
     const spread = ts.isSpreadElement(argument);
     const value = spread ? argument.expression : argument;
     const length = spread ? knownLength(value, checker) : 1;
@@ -12505,6 +12506,38 @@ function projectValueCalledThroughParameter(node: Invocation, body: ts.Node, ctx
       )
     );
   });
+
+  if (fromArguments) return true;
+
+  // A default (`function check(o = svc)`) is the value when the argument is missing or may be `undefined`
+  // (`check()`, `check(absent)`): judged as an argument would be.
+  return fn.parameters.some((parameter, index) => {
+    if (parameter.initializer === undefined || parameter.dotDotDotToken) return false;
+    const argument = exact ? node.arguments[index] : undefined;
+
+    if (argument !== undefined && !mayBeUndefined(argument, checker)) return false;
+    const value = parameter.initializer;
+
+    if (!inertEvaluation(value, ctx)) return true;
+
+    if (builtinValue(value, checker) || !mayBeProjectValue(value, ctx, new Set())) return false;
+
+    return readsArguments || mayRun(parameter, checker.getTypeAtLocation(value), false);
+  });
+}
+
+/** Whether an argument may be `undefined` (so that a parameter's default applies): its type allows it, or is not known. */
+function mayBeUndefined(argument: ts.Expression, checker: ts.TypeChecker): boolean {
+  if (ts.isSpreadElement(argument)) return true;
+  const type = checker.getTypeAtLocation(argument);
+  const allows = (each: ts.Type): boolean =>
+    each.isUnion()
+      ? each.types.some(allows)
+      : (each.flags &
+          (ts.TypeFlags.Undefined | ts.TypeFlags.Void | ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !==
+        0;
+
+  return allows(type);
 }
 
 /**
@@ -12899,8 +12932,8 @@ function descriptorsFixed(expression: ts.Expression, ctx: Ctx): boolean {
     return false;
   const name = declaration.name;
 
-  return descendants(source).every((node) => {
-    if (!ts.isIdentifier(node) || node === name || node.text !== name.text) return true;
+  return identifiersNamed(source, name.text).every((node) => {
+    if (node === name) return true;
 
     if (
       (ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
@@ -13348,13 +13381,11 @@ function identifierMayBeProject(identifier: ts.Identifier, ctx: Ctx, seen: Set<t
       !ts.isBindingElement(declaration)
     )
       return false;
-    const initializer = (declaration as ts.VariableDeclaration).initializer;
-
-    if (initializer && isFunction(skipValueWrappers(initializer))) return false;
-
-    // A primitive holds nothing (`test.each(['a', 'b'])('%s', (value) => …)` with every row a primitive).
+    // A primitive holds nothing. Neither does a row of a table of primitives (`test.each(['a'])('%s', (s) => …)`); a rest
+    // parameter is an array all the same. A function is an object members can be put in too.
     if (primitiveType(checker.getTypeAtLocation(name))) return false;
-    const rows = ts.isParameter(declaration) ? tableRows(declaration) : undefined;
+    const rows =
+      ts.isParameter(declaration) && !declaration.dotDotDotToken ? tableRows(declaration) : undefined;
 
     if (rows?.every((row) => tableOfPrimitives(row, checker))) return false;
 
@@ -13363,6 +13394,16 @@ function identifierMayBeProject(identifier: ts.Identifier, ctx: Ctx, seen: Set<t
 
   /** Whether what a binding of the test files is bound to may be project code. */
   function boundValueMayBeProject(declaration: ts.Declaration): boolean {
+    // A property the code adds to it (`plain.n = 1` on a function, which TypeScript records as a declaration of it): a
+    // write followed with the binding itself (see `storedThrough`), not a binding of its own.
+    if (
+      ts.isIdentifier(declaration) ||
+      ts.isPropertyAccessExpression(declaration) ||
+      ts.isElementAccessExpression(declaration) ||
+      ts.isBinaryExpression(declaration)
+    )
+      return false;
+
     // What the runner hands a test, suite or hook callback (a context, `done`): not project code. How a context is
     // used is judged by the context rules (see `handsContextToMixedCallback`).
     if (ts.isParameter(declaration)) {
@@ -13431,8 +13472,8 @@ function storesProjectValue(
 
   if (symbol === undefined) return true;
 
-  return descendants(name.getSourceFile()).some((node) => {
-    if (!ts.isIdentifier(node) || node === name || node.text !== name.text) return false;
+  return identifiersNamed(name.getSourceFile(), name.text).some((node) => {
+    if (node === name) return false;
 
     // A shorthand (`{ holder }`) stands for the variable, not the property.
     if (valueSymbolAt(node, checker) !== symbol) return false;
@@ -16825,6 +16866,10 @@ function propertyChain(expression: ts.Expression): string[] {
 }
 
 function descendants(node: ts.Node): ts.Node[] {
+  // A whole file is walked by many scans: once is enough (callers never change the list).
+  const cached = ts.isSourceFile(node) ? fileNodes.get(node) : undefined;
+
+  if (cached) return cached;
   const result: ts.Node[] = [];
   const visit = (current: ts.Node) => {
     result.push(current);
@@ -16832,7 +16877,32 @@ function descendants(node: ts.Node): ts.Node[] {
   };
   ts.forEachChild(node, visit);
 
+  if (ts.isSourceFile(node)) fileNodes.set(node, result);
+
   return result;
+}
+
+const fileNodes = new WeakMap<ts.SourceFile, ts.Node[]>();
+const fileNames = new WeakMap<ts.SourceFile, Map<string, ts.Identifier[]>>();
+
+/** The identifiers of a file with a given text, indexed once per file. */
+function identifiersNamed(source: ts.SourceFile, text: string): readonly ts.Identifier[] {
+  let index = fileNames.get(source);
+
+  if (index === undefined) {
+    index = new Map();
+
+    for (const node of descendants(source))
+      if (ts.isIdentifier(node)) {
+        const list = index.get(node.text);
+
+        if (list) list.push(node);
+        else index.set(node.text, [node]);
+      }
+    fileNames.set(source, index);
+  }
+
+  return index.get(text) ?? [];
 }
 
 function contains(parent: ts.Node, child: ts.Node): boolean {

@@ -2678,4 +2678,89 @@ describe('test contexts and ordinary helpers', () => {
       expect(byName(tests, name).suspicions, name).toContain('opaque_call');
     expect(byName(tests, 'plain loop').suspicions).not.toContain('opaque_call');
   });
+
+  it('follows member writes to a function-valued binding', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/function.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        let holder: any = () => {};
+        Object.assign(holder, { svc });
+        const plain: any = () => {};
+        plain.n = 1;
+        function check(o) { expect(o.svc.price(1)).toBe(2); }
+        test('function container', () => { check(holder); });
+        test('plain function container', () => { check(plain); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    expect(byName(tests, 'function container').suspicions).toContain('opaque_call');
+    expect(byName(tests, 'plain function container').suspicions).not.toContain('opaque_call');
+  });
+
+  it('takes a parameter default for the value when the argument may be missing or undefined', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/defaults.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        const absent: any = undefined;
+        function check(o: any = svc) { expect(o.price(1)).toBe(2); }
+        function plain(n: any = 1) { expect(n).toBe(1); }
+        test('missing argument', () => { check(); });
+        test('undefined argument', () => { check(absent); });
+        test('given argument', () => { check({ price: (n: number) => n + 1 }); });
+        test('plain default', () => { plain(); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of ['missing argument', 'undefined argument'])
+      expect(byName(tests, name).suspicions, name).toContain('opaque_call');
+    for (const name of ['given argument', 'plain default'])
+      expect(byName(tests, name).suspicions, name).not.toContain('opaque_call');
+  });
+
+  it("takes only the runner's own assertion for a check against eval", () => {
+    const body = (name: string) =>
+      `test('${name}', () => { expect(require('../src/svc').value(1)).toBe(2); });`;
+    const root = tempProject({
+      'src/svc.js': 'exports.value = (n) => n + 1;\n',
+      'test/local.test.js': `function assert(f) { return f('1'); }\nassert(eval);\n${body('local assert')}`,
+      'test/runner.test.js': `test('runner expect', () => { expect(eval).toEqual(expect.any(Function)); expect(require('../src/svc').value(1)).toBe(2); });`,
+    });
+    const { tests } = inventoryTests({
+      recognition: jest.recognition,
+      root,
+      config: VeritasConfig.parse({ analysis: { testInclude: ['test/*.test.js'] } }),
+    });
+    const asserted = (name: string) => byName(tests, name).targetCalls.some((call) => call.asserted);
+
+    expect(asserted('local assert')).toBe(false);
+    expect(byName(tests, 'local assert').suspicions).toContain('opaque_call');
+    expect(asserted('runner expect')).toBe(true);
+  });
+
+  it('tracks a rest parameter and other non-primitive rows, and leaves rows of primitives alone', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/rows.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        function check(o) { expect(o.price(1)).toBe(2); }
+        function same(s) { expect(s).toBe('a'); }
+        test.each(['a'])('rest row', (...args) => { (args as any).svc = svc; check((args as any).svc); });
+        test.each([{} as any])('any row', (row: any) => { row.svc = svc; check(row.svc); });
+        test.each([{} as { svc?: unknown } | string])('union row', (row: any) => { row.svc = svc; check(row.svc); });
+        test.each(['a'])('primitive row', (s) => { same(s); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of ['rest row', 'any row', 'union row'])
+      expect(byName(tests, name).suspicions, name).toContain('opaque_call');
+    expect(byName(tests, 'primitive row').suspicions).not.toContain('opaque_call');
+  });
 });
