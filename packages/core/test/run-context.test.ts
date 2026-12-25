@@ -487,4 +487,26 @@ describe('output past maxOutputBytes', () => {
         else process.env[name] = value;
     }
   });
+
+  it('redacts a whole secret environment value at the cut whose start and end overlap', async () => {
+    const value = 'a first second third fourth password=foobar fifth sixth a';
+    const previous = process.env.API_TOKEN;
+    process.env.API_TOKEN = value;
+
+    try {
+      // The head ends with the whole value; the tail starts with it.
+      const head = await run(
+        `process.stdout.write(${JSON.stringify(`bb ${'b '.repeat(470)}${value} later`)})`,
+      );
+      const tail = await run(`process.stderr.write(${JSON.stringify(`${'a '.repeat(500)}${value} later`)})`);
+
+      for (const part of ['first', 'fourth', 'fifth', 'sixth']) {
+        expect.soft(head.stdout, part).not.toContain(part);
+        expect.soft(tail.stderrTail ?? '', part).not.toContain(part);
+      }
+    } finally {
+      if (previous === undefined) delete process.env.API_TOKEN;
+      else process.env.API_TOKEN = previous;
+    }
+  });
 });

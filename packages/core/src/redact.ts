@@ -142,13 +142,23 @@ export function withoutCutSecretValue(
   env: NodeJS.ProcessEnv = process.env,
 ): string {
   const secrets = secretValues(env);
+  // A whole value is replaced first, as `redact` replaces it: one at the very edge whose start and end overlap (`a …
+  // a`) would otherwise lose that overlap to the trim, and no longer be found whole.
+  let whole = text;
 
-  return cut === 'start' ? withoutSecretEnd(text, secrets) : withoutSecretStart(text, secrets);
+  for (const value of secrets) if (whole.includes(value)) whole = whole.split(value).join(REDACTED);
+
+  return cut === 'start' ? withoutSecretEnd(whole, secrets) : withoutSecretStart(whole, secrets);
 }
 
-/** Text without the start of any of `secrets` it ends with (a value cut after the text). */
+/**
+ * Text without the start of any of `secrets` it ends with (a value cut after the text). Text that ends with a marker
+ * is left as it is: a value ended there, and what the marker stands for is no secret's start.
+ */
 function withoutSecretStart(text: string, secrets: string[]): string {
   let out = text;
+
+  if (out.endsWith(REDACTED)) return out;
 
   for (const value of secrets)
     for (let length = Math.min(value.length - 1, out.length); length > 0; length--)
@@ -160,9 +170,14 @@ function withoutSecretStart(text: string, secrets: string[]): string {
   return out;
 }
 
-/** Text without the end of any of `secrets` it starts with (the rest of a value cut before the text). */
+/**
+ * Text without the end of any of `secrets` it starts with (the rest of a value cut before the text). Text that starts
+ * with a marker is left as it is, as `withoutSecretStart` leaves one that ends with it.
+ */
 function withoutSecretEnd(text: string, secrets: string[]): string {
   let out = text;
+
+  if (out.startsWith(REDACTED)) return out;
 
   for (const value of secrets)
     for (let length = Math.min(value.length - 1, out.length); length > 0; length--)
