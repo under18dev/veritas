@@ -131,34 +131,33 @@ export function redactCutStart(text: string, env: NodeJS.ProcessEnv = process.en
 }
 
 /**
- * Output cut at its start or at its end without what is left there of a secret environment value the cut fell
- * inside. Done on the text as it came, before `redact`: redacting a token or a keyed value inside such a value (a
- * multi-word value holding `password=…`) changes what is left of it, so it would no longer be found as its end or its
- * start.
+ * Output cut at its start or at its end without what may be left there of a secret environment value the cut fell
+ * inside: the longest start of any value the text ends with (`'end'`), or the longest end of any value it starts with
+ * (`'start'`), a whole value included. Only one value can cross the cut, and the longest overlap takes all that is
+ * left of it, with any value or keyed secret inside it. Done on the text as it came, before anything is replaced:
+ * redacting a value or a `password=…` inside it would change what is left of it, so it would no longer be found.
+ * Over-removes rather than leaves a part.
  */
 export function withoutCutSecretValue(
   text: string,
   cut: 'start' | 'end',
   env: NodeJS.ProcessEnv = process.env,
 ): string {
-  const secrets = secretValues(env);
-  // A whole value is replaced first, as `redact` replaces it: one at the very edge whose start and end overlap (`a …
-  // a`) would otherwise lose that overlap to the trim, and no longer be found whole.
-  let whole = text;
+  let longest = 0;
 
-  for (const value of secrets) if (whole.includes(value)) whole = whole.split(value).join(REDACTED);
+  for (const value of secretValues(env))
+    for (let length = Math.min(value.length, text.length); length > longest; length--)
+      if (cut === 'end' ? text.endsWith(value.slice(0, length)) : text.startsWith(value.slice(-length))) {
+        longest = length;
+        break;
+      }
 
-  return cut === 'start' ? withoutSecretEnd(whole, secrets) : withoutSecretStart(whole, secrets);
+  return cut === 'end' ? text.slice(0, text.length - longest) : text.slice(longest);
 }
 
-/**
- * Text without the start of any of `secrets` it ends with (a value cut after the text). Text that ends with a marker
- * is left as it is: a value ended there, and what the marker stands for is no secret's start.
- */
+/** Text without the start of any of `secrets` it ends with (a value cut after the text). */
 function withoutSecretStart(text: string, secrets: string[]): string {
   let out = text;
-
-  if (out.endsWith(REDACTED)) return out;
 
   for (const value of secrets)
     for (let length = Math.min(value.length - 1, out.length); length > 0; length--)
@@ -170,14 +169,9 @@ function withoutSecretStart(text: string, secrets: string[]): string {
   return out;
 }
 
-/**
- * Text without the end of any of `secrets` it starts with (the rest of a value cut before the text). Text that starts
- * with a marker is left as it is, as `withoutSecretStart` leaves one that ends with it.
- */
+/** Text without the end of any of `secrets` it starts with (the rest of a value cut before the text). */
 function withoutSecretEnd(text: string, secrets: string[]): string {
   let out = text;
-
-  if (out.startsWith(REDACTED)) return out;
 
   for (const value of secrets)
     for (let length = Math.min(value.length - 1, out.length); length > 0; length--)

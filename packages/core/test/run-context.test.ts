@@ -509,4 +509,38 @@ describe('output past maxOutputBytes', () => {
       else process.env.API_TOKEN = previous;
     }
   });
+
+  it('drops all that is left of a cut secret environment value that holds another one', async () => {
+    const inner = 'alpha-secret-1';
+    const headValue = `w0 password=aaaaaa1 m1 m2 ${inner} tailword`;
+    const tailValue = `zz1 ${inner} m3 m4 m5 m6 m7 password=bbbbbb2 q1`;
+    const previous = {
+      API_TOKEN: process.env.API_TOKEN,
+      DB_SECRET: process.env.DB_SECRET,
+      DB_PASSWORD: process.env.DB_PASSWORD,
+    };
+    process.env.API_TOKEN = inner;
+    process.env.DB_SECRET = headValue;
+    process.env.DB_PASSWORD = tailValue;
+
+    try {
+      // The head ends right after the inner value, inside the outer one.
+      const headKept = `w0 password=aaaaaa1 m1 m2 ${inner}`;
+      const head = await run(
+        `process.stdout.write(${JSON.stringify(`${'b '.repeat((1000 - headKept.length) / 2)}${headValue} later`)})`,
+      );
+      // The tail starts with the inner value, inside the outer one.
+      const tail = await run(
+        `process.stderr.write(${JSON.stringify(`${'a '.repeat(498)}zz1 ${tailValue.slice(4)} later`)})`,
+      );
+
+      for (const part of ['w0', 'm1', 'm2', 'alpha']) expect.soft(head.stdout, part).not.toContain(part);
+      for (const part of ['m6', 'm7', 'q1', 'alpha'])
+        expect.soft(tail.stderrTail ?? '', part).not.toContain(part);
+    } finally {
+      for (const [name, value] of Object.entries(previous))
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+    }
+  });
 });
