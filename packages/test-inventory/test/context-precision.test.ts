@@ -4001,4 +4001,81 @@ describe('test contexts and ordinary helpers', () => {
     for (const name of ['outer default lacks the key', 'argument lacks the key'])
       expect.soft(byName(tests, name).suspicions, name).toContain('opaque_call');
   });
+
+  it('judges each local function of a chain once, however often it is reached', { timeout: 20_000 }, () => {
+    const chain = Array.from({ length: 12 }, (_, index) =>
+      index === 11
+        ? `function f${index}() { return { n: 1 }; }`
+        : `function f${index}() { f${index + 1}(); f${index + 1}(); f${index + 1}(); return f${index + 1}(); }`,
+    ).join('\n');
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/chain.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        ${chain}
+        function check(o) { expect(o.price(1)).toBe(2); }
+        test('deep chain', () => { check(f0()); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    expect(byName(tests, 'deep chain').suspicions).toContain('target_not_called');
+    expect(byName(tests, 'deep chain').suspicions).not.toContain('opaque_call');
+  });
+
+  it('takes the subject of toBeInstanceOf as handed to a Symbol.hasInstance not of the standard library', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/instance-matcher.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        class Custom { static [Symbol.hasInstance](o: any) { return o.price(1) === 2; } }
+        function custom(o) { expect(o).toBeInstanceOf(Custom); }
+        function error(o) { expect(o).not.toBeInstanceOf(Error); }
+        function object(o) { expect(o).toBeInstanceOf(Object); }
+        test('custom class', () => { custom(svc); });
+        test('Error', () => { error(svc); });
+        test('Object', () => { object(svc); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    expect.soft(byName(tests, 'custom class').suspicions).toContain('opaque_call');
+    for (const name of ['Error', 'Object'])
+      expect.soft(byName(tests, name).suspicions, name).not.toContain('opaque_call');
+  });
+
+  it('takes a function named only as a describe callback as the suite its hooks belong to', () => {
+    const header = `
+        import { beforeEach, describe, expect, test } from 'vitest';
+        import { App } from '../src/app';
+        let hit = false;
+    `;
+    const root = tempProject({
+      'src/app.ts': 'export class App { on(handler: () => void) { handler(); } }\n',
+      'test/named-suite.test.ts': `${header}
+        function suite() { beforeEach(() => { new App().on(() => { hit = true; }); }); test('other', () => {}); }
+        test('constant', () => { expect(hit).toBe(false); });
+        describe('nested', suite);
+      `,
+      'test/called-suite.test.ts': `${header}
+        function suite() { beforeEach(() => { new App().on(() => { hit = true; }); }); test('other', () => {}); }
+        test('constant beside a direct call', () => { expect(hit).toBe(false); });
+        describe('nested', suite);
+        suite();
+      `,
+      'test/exported-suite.test.ts': `${header}
+        export function suite() { beforeEach(() => { new App().on(() => { hit = true; }); }); test('other', () => {}); }
+        test('constant beside an export', () => { expect(hit).toBe(false); });
+        describe('nested', suite);
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    expect.soft(byName(tests, 'constant').suspicions).not.toContain('opaque_call');
+    expect.soft(byName(tests, 'constant').suspicions).toContain('target_not_called');
+    for (const name of ['constant beside a direct call', 'constant beside an export'])
+      expect.soft(byName(tests, name).suspicions, name).toContain('opaque_call');
+  });
 });

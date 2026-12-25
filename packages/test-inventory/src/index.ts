@@ -11812,10 +11812,7 @@ function handedToHasInstance(node: ts.Node, checker: ts.TypeChecker): boolean {
     check.left !== operand
   )
     return false;
-  const right = skipValueWrappers(check.right);
-  const declarations = ts.isIdentifier(right) ? (checker.getSymbolAtLocation(right)?.declarations ?? []) : [];
-
-  return !(declarations.length > 0 && declarations.every((declaration) => defaultLibrary(declaration)));
+  return !defaultLibraryClass(check.right, checker);
 }
 
 /**
@@ -12067,14 +12064,19 @@ function assertionReadsProjectSideEffect(
   const notRun = skippedSubtestBodies(body, checker).definite;
   /**
    * The uses of a function declared by name (a function declaration, or a variable holding a function) in the file,
-   * each through any parentheses around it; undefined when it is not such a function or is exported, so that it may
-   * run from anywhere.
+   * each through any parentheses around it; undefined when it is not such a function, is exported, or the file has a
+   * direct `eval` or a `with` (which may name it), so that it may run from anywhere.
    */
+  const dynamicScope = descendants(source).some(
+    (node) =>
+      ts.isWithStatement(node) ||
+      (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'eval'),
+  );
   const namedFunctionUses = (fn: ts.Node): ts.Node[] | undefined => {
     const name = nameOf(fn);
     const declaration = ts.isFunctionDeclaration(fn) ? fn : fn.parent;
 
-    if (!name || !ts.isIdentifier(name)) return undefined;
+    if (dynamicScope || !name || !ts.isIdentifier(name)) return undefined;
     const holder = ts.isVariableDeclaration(declaration) ? declaration.parent.parent : declaration;
 
     if (
@@ -12115,15 +12117,31 @@ function assertionReadsProjectSideEffect(
    * that ended before the test (an earlier sibling suite's `afterAll`).
    */
   const hookRunsForTest = (call: ts.CallExpression, hook: string): boolean => {
+    // The suite it is registered in: the callback of a `describe` written in place, or a function declared by name
+    // that is used only as the callback of `describe` registrations (`describe('nested', suite)`), registered where
+    // those are; anywhere else, the file.
     let suite: ts.Node | undefined = call.parent;
+    let registrations: ts.CallExpression[] | undefined;
 
-    while (
-      suite &&
-      !ts.isSourceFile(suite) &&
-      !(isFunction(suite) && ts.isCallExpression(suite.parent) && describeRegistration(suite.parent))
-    )
-      suite = suite.parent;
-    const scope = suite ?? source;
+    for (; suite && !ts.isSourceFile(suite); suite = suite.parent) {
+      if (isFunction(suite) && ts.isCallExpression(suite.parent) && describeRegistration(suite.parent)) {
+        registrations = [suite.parent];
+        break;
+      }
+      const uses = isFunctionLike(suite) ? namedFunctionUses(suite) : undefined;
+
+      if (
+        uses !== undefined &&
+        uses.length > 0 &&
+        uses.every(
+          (use) => ts.isCallExpression(use.parent) && describeRegistration(use.parent)?.callback === use,
+        )
+      ) {
+        registrations = uses.map((use) => use.parent as ts.CallExpression);
+        break;
+      }
+    }
+    const scope = registrations === undefined ? source : (suite as ts.Node);
     const encloses = ts.isSourceFile(scope) || contains(scope, body);
 
     if (runner.setup.has(hook)) return encloses;
@@ -12138,9 +12156,17 @@ function assertionReadsProjectSideEffect(
         !surelyNotRun(each),
     );
 
-    return runner.afterEach.has(hook)
-      ? encloses && earlierTest
-      : !encloses && scope.getEnd() < start && earlierTest;
+    if (runner.afterEach.has(hook)) return encloses && earlierTest;
+
+    // An `afterAll` of a suite registered, and so run to its end, before the test, once a test of it may have run.
+    return (
+      !encloses &&
+      registrations !== undefined &&
+      registrations.some((registration) => registration.getEnd() < start) &&
+      descendants(scope).some(
+        (each) => ts.isCallExpression(each) && testRegistration(each) !== undefined && !surelyNotRun(each),
+      )
+    );
   };
   /**
    * Whether a function declared by name runs for the analysed test, when every use of it is known: never used, it never
@@ -12367,7 +12393,10 @@ function identityAssertion(call: ts.CallExpression): boolean {
     return (
       last !== undefined &&
       (IDENTITY_ASSERTIONS.has(last) || last === 'equal' || last === 'equals') &&
-      names.slice(0, -1).every((name) => NEUTRAL_CHAIN_WORDS.has(name))
+      names.slice(0, -1).every((name) => NEUTRAL_CHAIN_WORDS.has(name)) &&
+      // `expect(o).toBeInstanceOf(C)` hands `o` to `C[Symbol.hasInstance]`: plain only for a class of the standard
+      // library.
+      (!INSTANCE_ASSERTIONS.has(last) || defaultLibraryClass(lastMatcherCall(expectCall)?.arguments[0]))
     );
   }
   const resolved = nodeAssertCall(call);
@@ -12379,7 +12408,45 @@ function identityAssertion(call: ts.CallExpression): boolean {
       ? memberName(callee)
       : undefined;
 
-  return name !== undefined && IDENTITY_ASSERTIONS.has(name);
+  // `assert.instanceOf(o, C)` (chai): as `toBeInstanceOf`.
+  return (
+    name !== undefined &&
+    IDENTITY_ASSERTIONS.has(name) &&
+    (!INSTANCE_ASSERTIONS.has(name) || defaultLibraryClass(call.arguments[1]))
+  );
+}
+
+/** The last call chained on `expect(…)`: the matcher call (`toBeInstanceOf(C)` in `expect(o).not.toBeInstanceOf(C)`). */
+function lastMatcherCall(expectCall: ts.CallExpression): ts.CallExpression | undefined {
+  let last: ts.CallExpression | undefined;
+
+  for (let current: ts.Node = expectCall; ; ) {
+    const parent = current.parent;
+
+    if (
+      (ts.isPropertyAccessExpression(parent) || ts.isCallExpression(parent)) &&
+      parent.expression === current
+    ) {
+      if (ts.isCallExpression(parent)) last = parent;
+      current = parent;
+    } else return last;
+  }
+}
+
+/**
+ * Whether an expression names a class of TypeScript's own default library (`Error`, `Object`), whose
+ * `Symbol.hasInstance` is the standard one; a package's or a hand-written `.d.ts`, or a class of the project or the
+ * test files, may declare one that does anything with what it is handed.
+ */
+function defaultLibraryClass(
+  expression: ts.Expression | undefined,
+  checker: ts.TypeChecker | undefined = runnerChecker,
+): boolean {
+  const value = expression && skipValueWrappers(expression);
+  const declarations =
+    value && ts.isIdentifier(value) ? (checker?.getSymbolAtLocation(value)?.declarations ?? []) : [];
+
+  return declarations.length > 0 && declarations.every((declaration) => defaultLibrary(declaration));
 }
 
 /**
@@ -13152,18 +13219,23 @@ function localFunctionPure(
 ): boolean {
   const { checker } = ctx;
 
-  if (
-    depth > ALIAS_DEPTH ||
-    visiting.has(fn) ||
-    IN_PROGRESS.has(fn) ||
-    ctx.projectSet.has(path.resolve(fn.getSourceFile().fileName))
-  )
+  if (ctx.projectSet.has(path.resolve(fn.getSourceFile().fileName))) return false;
+  const known = PURE_FUNCTIONS.get(fn);
+
+  if (known !== undefined) return known;
+
+  // A cycle, a chain too deep, or the work spent: not shown pure, and an answer that does not finish the analysis.
+  if (depth > ALIAS_DEPTH || visiting.has(fn) || IN_PROGRESS.has(fn) || !spendWork()) {
+    provisionalAnswers++;
+
     return false;
+  }
   visiting.add(fn);
   IN_PROGRESS.add(fn);
+  const before = provisionalAnswers;
 
   try {
-    return descendants(fn).every((each) => {
+    const pure = descendants(fn).every((each) => {
       if (!ts.isIdentifier(each) || inTypePosition(each)) return true;
       const parent = each.parent;
 
@@ -13205,10 +13277,34 @@ function localFunctionPure(
 
       return !identifierMayBeProject(each, ctx, new Set());
     });
+
+    // Kept only when no answer within it stood in for an analysis not finished.
+    if (provisionalAnswers === before) PURE_FUNCTIONS.set(fn, pure);
+
+    return pure;
   } finally {
     visiting.delete(fn);
     IN_PROGRESS.delete(fn);
   }
+}
+
+/**
+ * Local functions judged by `localFunctionPure` with an answer that does not rest on one not finished (a cycle, a
+ * chain cut short, the work spent): the same function reached again, from anywhere, is not judged again. Nodes belong
+ * to one program, so a node is a key for that program only.
+ */
+const PURE_FUNCTIONS = new WeakMap<ts.Node, boolean>();
+/** How many answers stood in for an analysis not finished (see `PURE_FUNCTIONS`). */
+let provisionalAnswers = 0;
+/** Analyses `localFunctionPure` and `storesProjectValue` may still start under the outermost one in progress. */
+let workLeft = 0;
+const WORK_LIMIT = 20_000;
+
+/** Takes one unit of the work shared by the analyses in progress, starting afresh at the outermost one. */
+function spendWork(): boolean {
+  if (IN_PROGRESS.size === 0) workLeft = WORK_LIMIT;
+
+  return workLeft-- > 0;
 }
 
 /**
@@ -13842,9 +13938,13 @@ function storesProjectValue(
 
   if (symbol === undefined) return true;
 
-  // Judged again while it is being judged (through a local function it is named in, or a loop over itself): not shown
-  // to store nothing.
-  if (IN_PROGRESS.has(symbol)) return true;
+  // Judged again while it is being judged (through a local function it is named in, or a loop over itself), or the
+  // work spent: not shown to store nothing.
+  if (IN_PROGRESS.has(symbol) || !spendWork()) {
+    provisionalAnswers++;
+
+    return true;
+  }
   IN_PROGRESS.add(symbol);
 
   try {
