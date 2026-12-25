@@ -4315,4 +4315,42 @@ describe('test contexts and ordinary helpers', () => {
     for (const name of ['member read by a local function', 'method keeping its this'])
       expect.soft(byName(tests, name).suspicions, name).not.toContain('opaque_call');
   });
+
+  it('takes no member written with what may be project code as a plain object', () => {
+    const root = tempProject({
+      'src/thing.ts': `${SERVICE}export class Thing { get n() { return value(1); } }\nexport const thing = new Thing();\n`,
+      'test/member-write.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc, thing } from '../src/thing';
+        function check(o) { expect(o.n).toBe(2); }
+        const written = { inner: { n: 1 }, svc };
+        written.inner = thing;
+        const swapped = { inner: { n: 1 }, svc, swap() { this.inner = thing; } };
+        swapped.swap();
+        const plain = { inner: { n: 1 }, svc };
+        plain.inner = { n: 1 };
+        plain.inner.n = 2;
+        const plainSwap = { inner: { n: 1 }, svc, swap() { this.inner = { n: 1 }; } };
+        plainSwap.swap();
+        test('member written with a project value', () => { check(written.inner); });
+        test('member written with a project value by a literal method', () => { check(swapped.inner); });
+        test('member written with plain values', () => { check(plain.inner); });
+        test('member written with a plain value by a literal method', () => { check(plainSwap.inner); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of [
+      'member written with a project value',
+      'member written with a project value by a literal method',
+    ])
+      expect.soft(byName(tests, name).suspicions, name).toContain('opaque_call');
+    for (const name of [
+      'member written with plain values',
+      'member written with a plain value by a literal method',
+    ]) {
+      expect.soft(byName(tests, name).suspicions, name).not.toContain('opaque_call');
+      expect.soft(byName(tests, name).suspicions, name).toContain('target_not_called');
+    }
+  });
 });

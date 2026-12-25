@@ -13609,18 +13609,16 @@ function descriptorsFixed(expression: ts.Expression, ctx: Ctx): boolean {
     if (!member) return false;
 
     // A member read, written or called: a method of a primitive, or one of an object literal of the test files that
-    // hands its `this` nowhere, called; a member written; a primitive read or a read only as a value. One that is an
-    // object, handed to project code or a package (`svc.install(box.holder)`), aliased or stored, or any other method
-    // called, may have its properties redefined there.
+    // hands its `this` nowhere, called; a member written with what is not project code; a primitive read or a read
+    // only as a value. One that is an object, handed to project code or a package (`svc.install(box.holder)`), aliased
+    // or stored, written with what may be project code (`box.inner = svcInstance`, whose getters a later read runs), or
+    // any other method called, may have its properties redefined there.
     return (
       (ts.isCallExpression(parent) &&
         parent.expression === use &&
         (ts.isPropertyAccessExpression(use) || ts.isElementAccessExpression(use)) &&
         (primitiveType(checker.getTypeAtLocation(use.expression)) || literalMethodKeepsThis(use, ctx))) ||
-      (ts.isBinaryExpression(parent) &&
-        parent.left === use &&
-        parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
-        parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment) ||
+      (ts.isBinaryExpression(parent) && parent.left === use && writesNoProjectValue(parent, ctx)) ||
       primitiveType(checker.getTypeAtLocation(use)) ||
       (primitiveUse(use) && !handedToHasInstance(use, checker))
     );
@@ -13628,8 +13626,32 @@ function descriptorsFixed(expression: ts.Expression, ctx: Ctx): boolean {
 }
 
 /**
+ * Whether an expression is an assignment that writes no value that may be project code: one that gives a primitive
+ * (`+=`, `-=` and the like), or one whose right side is a primitive or shown not to be project code
+ * (`box.inner = { n: 1 }`). `=`, `??=`, `||=` and `&&=` of what may be project code (`box.inner = svcInstance`) may
+ * put an object with getters where a later read takes the member for a plain data property.
+ */
+function writesNoProjectValue(assignment: ts.BinaryExpression, ctx: Ctx): boolean {
+  const operator = assignment.operatorToken.kind;
+
+  if (operator < ts.SyntaxKind.FirstAssignment || operator > ts.SyntaxKind.LastAssignment) return false;
+
+  if (
+    operator !== ts.SyntaxKind.EqualsToken &&
+    operator !== ts.SyntaxKind.QuestionQuestionEqualsToken &&
+    operator !== ts.SyntaxKind.BarBarEqualsToken &&
+    operator !== ts.SyntaxKind.AmpersandAmpersandEqualsToken
+  )
+    return true;
+  const value = assignment.right;
+
+  return primitiveType(ctx.checker.getTypeAtLocation(value)) || !mayBeProjectValue(value, ctx, new Set());
+}
+
+/**
  * Whether a method called (`box.inner.wire()`) is a function written in an object literal of the test files that hands
- * its `this` nowhere: it reads `arguments` not, and uses `this` only to read a primitive member or write a member.
+ * its `this` nowhere: it reads `arguments` not, and uses `this` only to read a primitive member or write a member with
+ * what is not project code.
  */
 function literalMethodKeepsThis(
   access: ts.PropertyAccessExpression | ts.ElementAccessExpression,
@@ -13676,10 +13698,7 @@ function literalMethodKeepsThis(
         const outer = parent.parent;
 
         return (
-          (ts.isBinaryExpression(outer) &&
-            outer.left === parent &&
-            outer.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
-            outer.operatorToken.kind <= ts.SyntaxKind.LastAssignment) ||
+          (ts.isBinaryExpression(outer) && outer.left === parent && writesNoProjectValue(outer, ctx)) ||
           primitiveType(checker.getTypeAtLocation(parent))
         );
       });
