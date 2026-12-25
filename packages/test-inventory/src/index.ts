@@ -11089,92 +11089,96 @@ function globalWrites(source: ts.SourceFile): { plain: Set<string>; global: Set<
   if (names === undefined) {
     const found = { plain: new Set<string>(), global: new Set<string>(), escaped: false };
     computingGlobals.add(source);
-    // The global object, also through an alias (`const g = globalThis`).
-    const globalObject = (expression: ts.Expression, depth = 0): boolean => {
-      const value = skipValueWrappers(expression);
 
-      if (!ts.isIdentifier(value) || depth > ALIAS_DEPTH) return false;
+    try {
+      // The global object, also through an alias (`const g = globalThis`).
+      const globalObject = (expression: ts.Expression, depth = 0): boolean => {
+        const value = skipValueWrappers(expression);
 
-      const symbol = runnerChecker && valueSymbolAt(value, runnerChecker);
-      const declarations = symbol?.declarations ?? [];
+        if (!ts.isIdentifier(value) || depth > ALIAS_DEPTH) return false;
 
-      // The global object itself: not a local of that name (`const globalThis = {}` in some scope).
-      if (GLOBAL_OBJECTS.has(value.text))
-        return declarations.every((declaration) => ambientDeclaration(declaration));
-      const declaration = symbol?.valueDeclaration;
+        const symbol = runnerChecker && valueSymbolAt(value, runnerChecker);
+        const declarations = symbol?.declarations ?? [];
 
-      return (
-        declaration !== undefined &&
-        ts.isVariableDeclaration(declaration) &&
-        declaration.initializer !== undefined &&
-        globalObject(declaration.initializer, depth + 1)
-      );
-    };
+        // The global object itself: not a local of that name (`const globalThis = {}` in some scope).
+        if (GLOBAL_OBJECTS.has(value.text))
+          return declarations.every((declaration) => ambientDeclaration(declaration));
+        const declaration = symbol?.valueDeclaration;
 
-    for (const node of descendants(source)) {
-      if (
-        ts.isBinaryExpression(node) &&
-        node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
-        node.operatorToken.kind <= ts.SyntaxKind.LastAssignment
-      ) {
-        const target = skipValueWrappers(node.left);
+        return (
+          declaration !== undefined &&
+          ts.isVariableDeclaration(declaration) &&
+          declaration.initializer !== undefined &&
+          globalObject(declaration.initializer, depth + 1)
+        );
+      };
 
-        // `expect = …` of a name nothing declares (a local `let expect` is another variable), and
-        // `globalThis.expect = …`.
+      for (const node of descendants(source)) {
         if (
-          ts.isIdentifier(target) &&
-          !(runnerChecker?.getSymbolAtLocation(target)?.declarations?.length ?? 0)
-        )
-          found.plain.add(target.text);
-        else if (
-          (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) &&
-          globalObject(target.expression)
-        )
-          found.global.add(memberName(target) ?? COMPUTED_MEMBER);
-      }
+          ts.isBinaryExpression(node) &&
+          node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+          node.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+        ) {
+          const target = skipValueWrappers(node.left);
 
-      // The global object handed on (`set(globalThis)`, `Object.assign(globalThis, …)`, `let g = globalThis`, put in a
-      // literal): what is written through it is not followed. Only a member of it, a `const` alias and `typeof` are.
-      if (ts.isIdentifier(node) && globalObject(node) && !followedGlobalUse(node)) found.escaped = true;
+          // `expect = …` of a name nothing declares (a local `let expect` is another variable), and
+          // `globalThis.expect = …`.
+          if (
+            ts.isIdentifier(target) &&
+            !(runnerChecker?.getSymbolAtLocation(target)?.declarations?.length ?? 0)
+          )
+            found.plain.add(target.text);
+          else if (
+            (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) &&
+            globalObject(target.expression)
+          )
+            found.global.add(memberName(target) ?? COMPUTED_MEMBER);
+        }
 
-      // Code made from a string (`Function('return this')()`, `(0, eval)('this')`, `eval(…)`) may reach it.
-      if (
-        (ts.isCallExpression(node) || ts.isNewExpression(node)) &&
-        codeFromString(node.expression, globalObject)
-      )
-        found.escaped = true;
+        // The global object handed on (`set(globalThis)`, `Object.assign(globalThis, …)`, `let g = globalThis`, put in a
+        // literal): what is written through it is not followed. Only a member of it, a `const` alias and `typeof` are.
+        if (ts.isIdentifier(node) && globalObject(node) && !followedGlobalUse(node)) found.escaped = true;
 
-      // The global `eval` or `Function` named anywhere else (`const e = eval`, `Reflect.apply(eval, …)`,
-      // `eval.call(…)`, `globalThis.Function` read): it may be called later in a way not followed.
-      if (
-        (ts.isIdentifier(node) ||
-          ts.isPropertyAccessExpression(node) ||
-          ts.isElementAccessExpression(node)) &&
-        globalCodeFromString(node, globalObject)
-      )
-        found.escaped = true;
-
-      // `Object.defineProperty(globalThis, 'expect', …)`, `Reflect.defineProperty(…)`.
-      if (ts.isCallExpression(node)) {
-        const callee = skipParens(node.expression);
-        const [target, key] = node.arguments;
-
+        // Code made from a string (`Function('return this')()`, `(0, eval)('this')`, `eval(…)`) may reach it.
         if (
-          ts.isPropertyAccessExpression(callee) &&
-          DESCRIPTOR_WRITERS.has(callee.name.text) &&
-          target !== undefined &&
-          globalObject(target)
+          (ts.isCallExpression(node) || ts.isNewExpression(node)) &&
+          codeFromString(node.expression, globalObject)
         )
-          found.global.add(key && ts.isStringLiteralLike(key) ? key.text : COMPUTED_MEMBER);
+          found.escaped = true;
 
-        // `Object.assign(globalThis, { manifest })`: the names written are those of the literals.
-        const keys = assignedKeys(node);
+        // The global `eval` or `Function` named anywhere else (`const e = eval`, `Reflect.apply(eval, …)`,
+        // `eval.call(…)`, `globalThis.Function` read): it may be called later in a way not followed.
+        if (
+          (ts.isIdentifier(node) ||
+            ts.isPropertyAccessExpression(node) ||
+            ts.isElementAccessExpression(node)) &&
+          globalCodeFromString(node, globalObject)
+        )
+          found.escaped = true;
 
-        if (keys !== undefined && target !== undefined && globalObject(target))
-          for (const each of keys) found.global.add(each);
+        // `Object.defineProperty(globalThis, 'expect', …)`, `Reflect.defineProperty(…)`.
+        if (ts.isCallExpression(node)) {
+          const callee = skipParens(node.expression);
+          const [target, key] = node.arguments;
+
+          if (
+            ts.isPropertyAccessExpression(callee) &&
+            DESCRIPTOR_WRITERS.has(callee.name.text) &&
+            target !== undefined &&
+            globalObject(target)
+          )
+            found.global.add(key && ts.isStringLiteralLike(key) ? key.text : COMPUTED_MEMBER);
+
+          // `Object.assign(globalThis, { manifest })`: the names written are those of the literals.
+          const keys = assignedKeys(node);
+
+          if (keys !== undefined && target !== undefined && globalObject(target))
+            for (const each of keys) found.global.add(each);
+        }
       }
+    } finally {
+      computingGlobals.delete(source);
     }
-    computingGlobals.delete(source);
     names = found;
     writtenGlobals.set(source, names);
   }
@@ -11736,6 +11740,29 @@ function contextUseUnfollowed(
       chain = chain.parent;
 
     if (ts.isCallExpression(chain.parent) && chain.parent.expression === chain) return false;
+
+    // `ctx instanceof Foo` hands the context to `Foo[Symbol.hasInstance]`, which may be anything but a class of the
+    // standard library's.
+    let operand: ts.Node = chain;
+
+    while (ts.isParenthesizedExpression(operand.parent)) operand = operand.parent;
+    const check = operand.parent;
+
+    if (
+      ts.isBinaryExpression(check) &&
+      check.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword &&
+      check.left === operand
+    ) {
+      const right = skipValueWrappers(check.right);
+      const declarations = ts.isIdentifier(right)
+        ? (checker.getSymbolAtLocation(right)?.declarations ?? [])
+        : [];
+
+      return !(
+        declarations.length > 0 &&
+        declarations.every((declaration) => declaration.getSourceFile().isDeclarationFile)
+      );
+    }
 
     // The context itself or a member read only as a value (`void ctx`, `typeof ctx`, `if (ctx)`, `t.name` in a
     // template): nothing goes anywhere.
@@ -13553,6 +13580,14 @@ function storesProjectValue(
       parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment
     )
       return mayBeProjectValue(parent.right, ctx, seen);
+
+    // `for (holder.svc of [svc])`: each element is written to the member (a `for…in` writes keys, strings).
+    if (
+      !direct &&
+      (ts.isForOfStatement(parent) || ts.isForInStatement(parent)) &&
+      parent.initializer === chain
+    )
+      return ts.isForOfStatement(parent) && mayBeProjectValue(parent.expression, ctx, seen);
     const handed = (call: ts.CallExpression) =>
       call.arguments.some(
         (argument) =>

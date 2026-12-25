@@ -3088,4 +3088,55 @@ describe('test contexts and ordinary helpers', () => {
       expect(byName(tests, name).suspicions, name).toContain('no_assertion');
     expect(byName(tests, 'handed context').suspicions).not.toContain('no_assertion');
   });
+
+  it('follows a member written by a loop or a destructuring assignment', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/loop-target.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        function check(o) { expect(o.price(1)).toBe(2); }
+        const h1: any = {};
+        for (h1.svc of [svc]);
+        const h2: any = {};
+        [h2.svc] = [svc];
+        const h3: any = {};
+        ({ a: h3.svc } = { a: svc });
+        const plain: any = {};
+        for (plain.n of [1, 2]);
+        test('for-of member', () => { check(h1.svc); });
+        test('array destructuring', () => { check(h2.svc); });
+        test('object destructuring', () => { check(h3.svc); });
+        test('plain for-of member', () => { check(plain.n); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of ['for-of member', 'array destructuring', 'object destructuring'])
+      expect(byName(tests, name).suspicions, name).toContain('opaque_call');
+    expect(byName(tests, 'plain for-of member').suspicions).not.toContain('opaque_call');
+  });
+
+  it('takes a context handed to instanceof, or flowing on as a value, for an escape', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/flows.test.ts': `
+        import { test } from 'node:test';
+        import { value } from '../src/svc';
+        class Foo { static [Symbol.hasInstance](x: unknown) { return !!x; } }
+        function helper(c: unknown) { return c; }
+        test('instanceof a local class', (ctx) => { if (ctx instanceof Foo) value(1); });
+        test('instanceof Object', (ctx) => { if (ctx instanceof Object) value(1); });
+        test('and helper', (ctx) => { ctx && helper(ctx); value(1); });
+        test('comma', (ctx) => { const x = (0, ctx); value(1); return x; });
+        test('conditional', (ctx) => { const x = Math.random() ? ctx : 1; value(1); return x; });
+        test('nullish', (ctx) => { const x = ctx ?? 1; value(1); return x; });
+      `,
+    });
+    const { tests } = inventory(root, node.recognition);
+
+    for (const name of ['instanceof a local class', 'and helper', 'comma', 'conditional', 'nullish'])
+      expect(byName(tests, name).suspicions, name).not.toContain('no_assertion');
+    expect(byName(tests, 'instanceof Object').suspicions).toContain('no_assertion');
+  });
 });
