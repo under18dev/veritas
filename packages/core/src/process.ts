@@ -347,10 +347,11 @@ export function runCommand(
         exitCode: null,
         signal: null,
         // Where output was cut, a secret running across the cut is dropped in part, which `redact` (matching whole
-        // secrets only) would leave (see `redactCutEnd`).
-        stdout: redact(cut.stdout ? redactCutEnd(stdout) : stdout),
-        stderr: redact(cut.stderr ? redactCutEnd(stderr) : stderr),
-        ...(stderrTail === null ? {} : { stderrTail: redact(redactCutStart(stderrTail)) }),
+        // secrets only) would leave (see `redactCutEnd`). Whole secrets are redacted first, while the words around
+        // them that some patterns need (`password:` before a value, a key block's BEGIN) are still there to drop.
+        stdout: cut.stdout ? redactAtCut(stdout, redactCutEnd) : redact(stdout),
+        stderr: cut.stderr ? redactAtCut(stderr, redactCutEnd) : redact(stderr),
+        ...(stderrTail === null ? {} : { stderrTail: redactAtCut(stderrTail, redactCutStart) }),
         durationMs: Date.now() - started,
         timedOut,
         ...result,
@@ -371,6 +372,11 @@ export function runCommand(
     child.on('error', (error) => finish({ spawnError: error.message }));
     child.on('close', (exitCode, signal) => finish({ exitCode, signal }));
   });
+}
+
+/** Output cut at one edge, redacted: whole secrets first, then what is left of one at the cut, then all again. */
+function redactAtCut(text: string, atCut: (text: string) => string): string {
+  return redact(atCut(redact(text)));
 }
 
 /** The longest start of `text` whose UTF-8 encoding takes at most `bytes` bytes, never ending in part of a character. */

@@ -381,4 +381,21 @@ describe('output past maxOutputBytes', () => {
 
     expect(r.stderrTail).not.toContain('hunter22');
   });
+
+  it('redacts a whole secret in the tail before dropping the words at its cut', async () => {
+    const body = `${'M'.repeat(64)}\n`.repeat(5);
+    const cases = [
+      // Four words before the key, as many as the cut drops.
+      ['x y z password: hunter22 trailing output', 'hunter22'],
+      ['x y z Authorization: Bearer abcd1234ef trailing', 'abcd1234ef'],
+      [`-----BEGIN RSA PRIVATE KEY-----\n${body}-----END RSA PRIVATE KEY-----\nafter`, 'MMMM'],
+    ];
+
+    for (const [rest, secret] of cases) {
+      const r = await run(`process.stderr.write('a '.repeat(500) + ${JSON.stringify(rest)})`);
+
+      expect.soft(r.stderr, rest).toBe('a '.repeat(500));
+      expect.soft(r.stderrTail ?? '', rest).not.toContain(secret);
+    }
+  });
 });
