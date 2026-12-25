@@ -16807,7 +16807,14 @@ function boundAs(identifier: ts.Identifier): string | undefined {
   if (ts.isVariableDeclaration(declaration) && declaration.initializer) {
     const value = skipValueWrappers(declaration.initializer);
 
-    return ts.isIdentifier(value) ? value.text : undefined;
+    if (ts.isIdentifier(value)) return value.text;
+
+    // `const check = runner.expect`, `runner['expect']`: the member read (whose holder `assertionBinding` judges).
+    if (ts.isPropertyAccessExpression(value)) return value.name.text;
+
+    return ts.isElementAccessExpression(value) && ts.isStringLiteralLike(value.argumentExpression)
+      ? value.argumentExpression.text
+      : undefined;
   }
 
   if (
@@ -16824,22 +16831,41 @@ function boundAs(identifier: ts.Identifier): string | undefined {
 }
 
 /**
- * The member of a package's namespace a destructured name takes (`const { expect } = runner` with
- * `import * as runner from 'vitest'`, also through a `const` alias of the namespace): `runner` when the member is one
- * of the runner's assertion names and the name is never written again, `unknown` when the namespace or the member is
- * not shown to be such, and undefined when what is destructured is not a namespace import at all (a local object).
+ * The member of a package's namespace a name is bound to, destructured (`const { expect } = runner`) or read
+ * (`const expect = runner.expect`, `runner['expect']`), with `import * as runner from 'vitest'`, also through a `const`
+ * alias of the namespace: `runner` when the member is one of the runner's assertion names and neither the name nor the
+ * namespace is ever written again, `unknown` when the namespace or the member is not shown to be such, and undefined
+ * when what it is taken from is not a namespace import at all (a local object).
  */
-function namespaceMember(declaration: ts.BindingElement, depth = 0): 'runner' | 'unknown' | undefined {
-  const holder = declaration.parent.parent;
+function namespaceMember(declaration: ts.Declaration, depth = 0): 'runner' | 'unknown' | undefined {
+  let initializer: ts.Expression | undefined;
+  let key: ts.Node | undefined;
 
-  if (
-    !ts.isObjectBindingPattern(declaration.parent) ||
-    declaration.dotDotDotToken ||
-    !ts.isVariableDeclaration(holder) ||
-    !holder.initializer
-  )
-    return undefined;
-  const source = skipValueWrappers(holder.initializer);
+  if (ts.isBindingElement(declaration)) {
+    const holder = declaration.parent.parent;
+
+    if (
+      !ts.isObjectBindingPattern(declaration.parent) ||
+      declaration.dotDotDotToken ||
+      !ts.isVariableDeclaration(holder) ||
+      !holder.initializer
+    )
+      return undefined;
+    initializer = holder.initializer;
+    key = declaration.propertyName ?? declaration.name;
+  } else if (ts.isVariableDeclaration(declaration) && declaration.initializer) {
+    const read = skipValueWrappers(declaration.initializer);
+
+    if (ts.isPropertyAccessExpression(read)) {
+      initializer = read.expression;
+      key = read.name;
+    } else if (ts.isElementAccessExpression(read)) {
+      initializer = read.expression;
+      key = read.argumentExpression;
+    } else return undefined;
+  } else return undefined;
+  const source = skipValueWrappers(initializer);
+  const name = ts.getNameOfDeclaration(declaration);
 
   if (!ts.isIdentifier(source) || runnerChecker === undefined) return undefined;
   const namespace = (identifier: ts.Identifier, level: number): 'package' | 'other' | undefined => {
@@ -16871,9 +16897,8 @@ function namespaceMember(declaration: ts.BindingElement, depth = 0): 'runner' | 
   const kind = namespace(source, depth);
 
   if (kind === undefined) return undefined;
-  const key = declaration.propertyName ?? declaration.name;
   const member = ts.isIdentifier(key) || ts.isStringLiteralLike(key) ? key.text : undefined;
-  const fixed = ts.isIdentifier(declaration.name) && bindingFixed(declaration.name, runnerChecker);
+  const fixed = name !== undefined && ts.isIdentifier(name) && bindingFixed(name, runnerChecker);
 
   return kind === 'package' &&
     fixed &&
@@ -16964,8 +16989,9 @@ function assertionBinding(identifier: ts.Identifier, depth = 0): 'runner' | 'loc
         continue;
       }
 
-      // `const { expect } = runner` with `import * as runner from 'vitest'`: as the same import.
-      const member = ts.isBindingElement(declaration) ? namespaceMember(declaration) : undefined;
+      // `const { expect } = runner`, `const expect = runner.expect` with `import * as runner from 'vitest'`: as the
+      // same import.
+      const member = namespaceMember(declaration);
 
       if (member !== undefined) {
         if (member === 'unknown') unknown = true;

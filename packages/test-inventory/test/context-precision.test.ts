@@ -3650,4 +3650,50 @@ describe('test contexts and ordinary helpers', () => {
       expect.soft(byName(tests, name).suspicions, name).toContain('opaque_call');
     expect.soft(byName(tests, 'plain property').suspicions).not.toContain('opaque_call');
   });
+
+  it('reads an expect read off the runner namespace as the runner, and only that', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/member.test.ts': `
+        import * as runner from 'vitest';
+        import { svc } from '../src/svc';
+        const expect = runner.expect;
+        runner.test('namespace member read', () => { expect(svc.price(1)).toBe(2); });
+      `,
+      'test/element.test.ts': `
+        import * as runner from 'vitest';
+        import { svc } from '../src/svc';
+        const ns = runner;
+        const check = ns['expect'];
+        runner.test('namespace element read', () => { check(svc.price(1)).toBe(2); });
+      `,
+      'test/fake.test.ts': `
+        import { test } from 'vitest';
+        import { svc } from '../src/svc';
+        const fakeNamespace: any = { expect: () => ({ toBe() {} }) };
+        const expect = fakeNamespace.expect;
+        test('fake namespace read', () => { expect(svc.price(1)).toBe(2); });
+      `,
+      'test/other.test.ts': `
+        import * as runner from 'vitest';
+        import { svc } from '../src/svc';
+        const expect: any = runner.vi;
+        runner.test('member not an assertion', () => { expect(svc.price(1)).toBe(2); });
+      `,
+      'test/written.test.ts': `
+        import * as runner from 'vitest';
+        import { svc } from '../src/svc';
+        let expect: any = runner.expect;
+        expect = () => ({ toBe() {} });
+        runner.test('written alias', () => { expect(svc.price(1)).toBe(2); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+    const asserted = (name: string) => byName(tests, name).targetCalls.some((call) => call.asserted);
+
+    for (const name of ['namespace member read', 'namespace element read'])
+      expect.soft(asserted(name), name).toBe(true);
+    for (const name of ['fake namespace read', 'member not an assertion', 'written alias'])
+      expect.soft(asserted(name), name).toBe(false);
+  });
 });
