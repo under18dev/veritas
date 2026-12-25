@@ -11659,8 +11659,8 @@ function contextUseUnfollowed(
       ? checker.getShorthandAssignmentValueSymbol(node.parent)
       : checker.getSymbolAtLocation(node);
   const all = descendants(body);
-  // Nor what a closure bound to a `const` that is never named again holds (`const unused = () => sink(t)`): it is never
-  // called and goes nowhere. A closure written inline anywhere, or whose name is used in any way, counts.
+  // Nor what a closure bound to a `const` that is never named again holds (`const unused = () => sink(t)`), or a
+  // function declared and never named (`function unused() { return t; }`): it is never called and goes nowhere. A closure written inline anywhere, or whose name is used in any way, counts.
   // A direct `eval` or a `with` may name any of them.
   const dynamicScope = all.some(
     (node) =>
@@ -11668,18 +11668,27 @@ function contextUseUnfollowed(
       (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'eval'),
   );
   const unusedClosures = all.flatMap((node) => {
-    if (
-      dynamicScope ||
-      !ts.isVariableDeclaration(node) ||
-      !ts.isIdentifier(node.name) ||
-      !node.initializer ||
-      (ts.getCombinedNodeFlags(node) & ts.NodeFlags.Const) === 0
-    )
-      return [];
-    const closure = skipValueWrappers(node.initializer);
+    if (dynamicScope) return [];
+    let closure: ts.Node;
+    let name: ts.Identifier;
 
-    if (!ts.isArrowFunction(closure) && !ts.isFunctionExpression(closure)) return [];
-    const name = node.name;
+    // A function declared and never named, before or after it (it is hoisted), is never called either.
+    if (ts.isFunctionDeclaration(node) && node.name !== undefined && node.body !== undefined) {
+      closure = node;
+      name = node.name;
+    } else {
+      if (
+        !ts.isVariableDeclaration(node) ||
+        !ts.isIdentifier(node.name) ||
+        !node.initializer ||
+        (ts.getCombinedNodeFlags(node) & ts.NodeFlags.Const) === 0
+      )
+        return [];
+      closure = skipValueWrappers(node.initializer);
+
+      if (!ts.isArrowFunction(closure) && !ts.isFunctionExpression(closure)) return [];
+      name = node.name;
+    }
     const symbol = checker.getSymbolAtLocation(name);
     const named =
       symbol === undefined ||
@@ -11992,6 +12001,10 @@ function assertionReadsProjectSideEffect(
 
       // A method of a primitive (`hit.toUpperCase()`): a primitive cannot change, so nothing is written.
       if (primitiveType(checker.getTypeAtLocation(target))) return undefined;
+
+      // Nor does a method of the standard library's collections that only reads (`values.includes(1)`).
+      if (readOnlyCollectionMethod(skipParens(node.expression) as ts.PropertyAccessExpression, checker))
+        return undefined;
     }
 
     if (target === undefined) return undefined;
@@ -12880,10 +12893,12 @@ function localFunctionPure(
   if (
     depth > ALIAS_DEPTH ||
     visiting.has(fn) ||
+    IN_PROGRESS.has(fn) ||
     ctx.projectSet.has(path.resolve(fn.getSourceFile().fileName))
   )
     return false;
   visiting.add(fn);
+  IN_PROGRESS.add(fn);
 
   try {
     return descendants(fn).every((each) => {
@@ -12930,6 +12945,7 @@ function localFunctionPure(
     });
   } finally {
     visiting.delete(fn);
+    IN_PROGRESS.delete(fn);
   }
 }
 
@@ -13560,6 +13576,30 @@ function storesProjectValue(
   // The type of the container itself, when `name` is a parameter it is handed to.
   held?: ts.Type,
 ): boolean {
+  const symbol = ctx.checker.getSymbolAtLocation(name);
+
+  if (symbol === undefined) return true;
+
+  // Judged again while it is being judged (through a local function it is named in, or a loop over itself): not shown
+  // to store nothing.
+  if (IN_PROGRESS.has(symbol)) return true;
+  IN_PROGRESS.add(symbol);
+
+  try {
+    return containerUsesStore(name, ctx, seen, held);
+  } finally {
+    IN_PROGRESS.delete(symbol);
+  }
+}
+
+/**
+ * Analyses in progress, shared by every path that may lead back into them (a local function judged pure through a
+ * container it names, judged through a call of the function): one entered again is not shown safe, rather than
+ * followed without end. The analysis is synchronous, so a set for the module is enough.
+ */
+const IN_PROGRESS = new Set<ts.Node | ts.Symbol>();
+
+function containerUsesStore(name: ts.Identifier, ctx: Ctx, seen: Set<ts.Node>, held?: ts.Type): boolean {
   const { checker } = ctx;
   const symbol = checker.getSymbolAtLocation(name);
 
@@ -13597,6 +13637,51 @@ function storesProjectValue(
           argument !== chain &&
           mayBeProjectValue(ts.isSpreadElement(argument) ? argument.expression : argument, ctx, seen),
       );
+    // The arguments of an assertion but the container, also those of the matchers chained on `expect(…)`.
+    const assertionCallbacks = (call: ts.CallExpression, held: ts.Node = chain) => {
+      const found = call.arguments.filter((argument) => argument !== held);
+      let outer: ts.Node = call;
+
+      while (
+        (ts.isPropertyAccessExpression(outer.parent) && outer.parent.expression === outer) ||
+        (ts.isCallExpression(outer.parent) && outer.parent.expression === outer) ||
+        valueWrapper(outer.parent)
+      ) {
+        outer = outer.parent;
+
+        if (ts.isCallExpression(outer)) found.push(...outer.arguments);
+      }
+
+      return found;
+    };
+    // Whether a value may be a function: written in place, typed callable, or of a type not known.
+    const mayRun = (value: ts.Expression) => {
+      const type = checker.getTypeAtLocation(value);
+
+      return (
+        isFunctionLike(skipValueWrappers(value)) ||
+        (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0 ||
+        type.getCallSignatures().length > 0
+      );
+    };
+    // Whether the result of a call is used as more than a primitive: not dropped (an expression statement), not of a
+    // primitive type, and not read only as a value (`holder.get('a') === 1`, `if (holder.has(k))`).
+    const resultKept = (call: ts.CallExpression) => {
+      let outer: ts.Node = call;
+
+      while (valueWrapper(outer.parent)) outer = outer.parent;
+
+      if (primitiveType(checker.getTypeAtLocation(call)) || primitiveUse(outer)) return false;
+      const user = outer.parent;
+
+      // Or only read by an assertion (`expect(holder.get(k)).toBe(1)`).
+      return !(
+        ts.isCallExpression(user) &&
+        user.arguments.some((argument) => argument === outer) &&
+        (isExpectCall(user) || isAssertCall(user)) &&
+        !assertionCallbacks(user, outer).some(mayRun)
+      );
+    };
     const argumentOf = (call: ts.Node): call is ts.CallExpression =>
       ts.isCallExpression(call) && call.arguments.some((argument) => argument === chain);
     // Handed to a call that does not keep it: an assertion, a copying call of the standard library, or a local
@@ -13604,7 +13689,10 @@ function storesProjectValue(
     const handedOn = (call: ts.CallExpression) => {
       if (handed(call)) return true;
 
-      if (isExpectCall(call) || isAssertCall(call) || matcherCall(call)) return false;
+      // An assertion only reads it, unless it is also handed a callback that may be run with it
+      // (`expect(holder).toSatisfy((h) => { h.svc = svc; return true; })`).
+      if (isExpectCall(call) || isAssertCall(call) || matcherCall(call))
+        return assertionCallbacks(call).some(mayRun);
       const callee = skipValueWrappers(call.expression);
       const kind = calleeKind(ts.isPropertyAccessExpression(callee) ? callee.name : callee, ctx);
 
@@ -13637,7 +13725,8 @@ function storesProjectValue(
       // which are uses judged here too; any other (`done()`) only when called with nothing that may be project code.
       if ((ts.isCallExpression(parent) || ts.isNewExpression(parent)) && parent.expression === chain)
         return (
-          !(ts.isFunctionDeclaration(name.parent) || ts.isClassDeclaration(name.parent)) && handed(parent)
+          !(ts.isFunctionDeclaration(name.parent) || ts.isClassDeclaration(name.parent)) &&
+          (handed(parent) || (ts.isCallExpression(parent) && resultKept(parent)))
         );
 
       // Iterated by a loop binding each element to a name (`for (const tc of cases)`): what is written through
@@ -13687,8 +13776,10 @@ function storesProjectValue(
     if ((ts.isForOfStatement(parent) || ts.isForInStatement(parent)) && parent.initializer === chain)
       return depth > 1 || (ts.isForOfStatement(parent) && mayBeProjectValue(parent.expression, ctx, seen));
 
-    // A method of it, or of a member, called with nothing that may be project code.
-    if (ts.isCallExpression(parent) && parent.expression === chain) return handed(parent);
+    // A method of it, or of a member, called with nothing that may be project code, whose result is not kept: what it
+    // gives back may be part of the container (`calls.get('a').push(svc)`, `const inner = holder.get(k)`).
+    if (ts.isCallExpression(parent) && parent.expression === chain)
+      return handed(parent) || resultKept(parent);
 
     // A member handed to a call that does not keep it (`check(holder.n)`), the same as the container.
     if (argumentOf(parent)) return handedOn(parent);
@@ -13840,6 +13931,67 @@ function mayBeStream(type: ts.Type): boolean {
   if (type.isUnion()) return type.types.some(mayBeStream);
 
   return /Stream/.test(type.getSymbol()?.getName() ?? '');
+}
+
+/** Methods of the standard library's arrays, strings, maps and sets that never change the value they are called on. */
+const READ_ONLY_METHODS = new Map([
+  [
+    'Array',
+    [
+      'at',
+      'concat',
+      'entries',
+      'every',
+      'filter',
+      'find',
+      'findIndex',
+      'findLast',
+      'findLastIndex',
+      'flat',
+      'flatMap',
+      'forEach',
+      'includes',
+      'indexOf',
+      'join',
+      'keys',
+      'lastIndexOf',
+      'map',
+      'reduce',
+      'reduceRight',
+      'slice',
+      'some',
+      'toLocaleString',
+      'toReversed',
+      'toSorted',
+      'toSpliced',
+      'toString',
+      'values',
+      'with',
+    ],
+  ],
+  ['String', ['at', 'charAt', 'endsWith', 'includes', 'indexOf', 'slice', 'split', 'startsWith', 'trim']],
+  ['Map', ['entries', 'forEach', 'get', 'has', 'keys', 'values']],
+  ['Set', ['entries', 'forEach', 'has', 'keys', 'values']],
+]);
+
+/**
+ * Whether a member called is one of `READ_ONLY_METHODS`, declared by TypeScript's own library on that collection (or
+ * its read-only form), not a method of the same name of another value.
+ */
+function readOnlyCollectionMethod(member: ts.PropertyAccessExpression, checker: ts.TypeChecker): boolean {
+  const declarations = checker.getSymbolAtLocation(member.name)?.declarations ?? [];
+
+  return (
+    declarations.length > 0 &&
+    declarations.every((declaration) => {
+      const owner = declaration.parent;
+
+      if (!defaultLibrary(declaration) || !ts.isInterfaceDeclaration(owner)) return false;
+      const collection = owner.name.text.replace(/^Readonly/, '');
+
+      return READ_ONLY_METHODS.get(collection)?.includes(member.name.text) === true;
+    })
+  );
 }
 
 /**

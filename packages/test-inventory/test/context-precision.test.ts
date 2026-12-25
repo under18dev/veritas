@@ -3340,4 +3340,142 @@ describe('test contexts and ordinary helpers', () => {
     expect.soft(byName(tests, 'named like the library').suspicions).not.toContain('no_assertion');
     expect.soft(byName(tests, 'library class').suspicions).toContain('no_assertion');
   });
+
+  it('stops at a container judged again through a local function or a loop over itself', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/cycle.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc, value } from '../src/svc';
+        function look(o) { expect(o.price(1)).toBe(2); }
+        const holder: any = {};
+        function check(o) { expect(holder).toBe(o); }
+        const shared: any = {};
+        function a(o) { b(shared); }
+        function b(o) { a(shared); }
+        var xs: any = [[]];
+        for (var xs of xs) {}
+        var left: any = [];
+        var right: any = [];
+        for (var left of right) {}
+        for (var right of left) {}
+        test('helper naming the container', () => { check(holder); });
+        test('mutual helpers', () => { a(shared); expect(value(1)).toBe(2); });
+        test('loop over itself', () => { look(xs); });
+        test('crossed loops', () => { look(left); });
+        test('plain', () => { expect(value(1)).toBe(2); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    // Each judged again while it is being judged: not shown to store nothing.
+    for (const name of ['loop over itself', 'crossed loops'])
+      expect.soft(byName(tests, name).suspicions, name).toContain('opaque_call');
+    expect.soft(byName(tests, 'mutual helpers').targetCalls.some((call) => call.asserted)).toBe(true);
+    expect.soft(byName(tests, 'plain').suspicions).not.toContain('opaque_call');
+    expect.soft(byName(tests, 'helper naming the container').suspicions).toBeDefined();
+  });
+
+  it('takes what a method of a container gives back as part of it unless only read as a primitive', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/result.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        function run(o) { o.start(); expect(1).toBe(1); }
+        const calls: any = new Map();
+        calls.get('a').push(svc);
+        const cache: any = new Map();
+        cache.get('k').value = svc;
+        const store: any = new Map();
+        const inner = store.get('k');
+        inner.svc = svc;
+        const read: any = new Map();
+        if (read.get('a') === 1) void 0;
+        read.has('k');
+        void read.size;
+        test('pushed into a result', () => { run(calls); });
+        test('written into a result', () => { run(cache); });
+        test('result kept in a local', () => { run(store); });
+        test('results read as primitives', () => { run(read); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of ['pushed into a result', 'written into a result', 'result kept in a local'])
+      expect.soft(byName(tests, name).suspicions, name).toContain('opaque_call');
+    expect.soft(byName(tests, 'results read as primitives').suspicions).not.toContain('opaque_call');
+  });
+
+  it('takes a container handed to an assertion with a callback as escaping', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/satisfy.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        function check(o) { expect(o.price(1)).toBe(2); }
+        const written: any = {};
+        expect(written).toSatisfy((h) => { h.svc = svc; return true; });
+        const compared: any = {};
+        expect(compared).toEqual({});
+        test('assertion with a callback', () => { check(written.svc); });
+        test('assertion only comparing', () => { check(compared.svc); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    expect.soft(byName(tests, 'assertion with a callback').suspicions).toContain('opaque_call');
+    expect.soft(byName(tests, 'assertion only comparing').suspicions).not.toContain('opaque_call');
+  });
+
+  it('ignores a context captured only by a function declared and never named', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/declared.test.ts': `
+        import { test } from 'node:test';
+        import { value } from '../src/svc';
+        test('unused declaration', (ctx) => { function unused() { return ctx; } value(1); });
+        test('called declaration', (ctx) => { function used() { return ctx; } used(); value(1); });
+        test('called before it is declared', (ctx) => { hoisted(); value(1); function hoisted() { return ctx; } });
+      `,
+    });
+    const { tests } = inventory(root, node.recognition);
+
+    expect.soft(byName(tests, 'unused declaration').suspicions).toContain('no_assertion');
+    expect.soft(byName(tests, 'unused declaration').suspicions).not.toContain('opaque_call');
+    for (const name of ['called declaration', 'called before it is declared'])
+      expect.soft(byName(tests, name).suspicions, name).not.toContain('no_assertion');
+  });
+
+  it('takes no read-only method of the standard library collections for a side-effect write', () => {
+    const root = tempProject({
+      'src/app.ts': 'export class App { on(handler: () => void) { handler(); } }\n',
+      'test/read-only.test.ts': `
+        import { expect, it } from 'vitest';
+        import { App } from '../src/app';
+        const values = [1];
+        const seen = new Set([1]);
+        const list = [1];
+        const sorted = [2, 1];
+        class Bag { includes(n: number) { return true; } }
+        const bag = new Bag();
+        new App().on(() => { values.includes(1); });
+        new App().on(() => { seen.has(1); });
+        new App().on(() => { list.push(2); });
+        new App().on(() => { sorted.sort(); });
+        new App().on(() => { bag.includes(1); });
+        it('array includes', () => { expect(values).toEqual([1]); });
+        it('set has', () => { expect(seen.size).toBe(1); });
+        it('array push', () => { expect(list).toEqual([1, 2]); });
+        it('array sort', () => { expect(sorted).toEqual([1, 2]); });
+        it('method of the same name', () => { expect(bag).toBeDefined(); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of ['array includes', 'set has'])
+      expect.soft(byName(tests, name).suspicions, name).not.toContain('opaque_call');
+    for (const name of ['array push', 'array sort', 'method of the same name'])
+      expect.soft(byName(tests, name).suspicions, name).toContain('opaque_call');
+  });
 });
