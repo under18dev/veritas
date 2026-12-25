@@ -100,3 +100,49 @@ With `--allow-write`, `apply_approved_improvement` is registered. It needs the e
 ::: warning
 The MCP server runs the project's tests and functions, with the same trust as `npm test`. Do not point it at a repository you do not trust; see [Untrusted repositories](/guide/untrusted-repositories).
 :::
+
+## OpenCode
+
+[OpenCode](https://opencode.ai) can use both the skill and the MCP server.
+
+### Skill
+
+OpenCode loads `SKILL.md` skills from `.opencode/skills/` in the project and `~/.config/opencode/skills/` for all projects. It also reads `.claude/skills/` and `.agents/skills/` (and `~/.claude/skills/`, `~/.agents/skills/`), so the skill installed for Claude Code [as above](#install) needs no second copy. To install it for OpenCode only:
+
+```bash
+mkdir -p .opencode/skills/veritas
+curl -fsSL https://raw.githubusercontent.com/under18dev/veritas/main/skills/veritas/SKILL.md \
+  -o .opencode/skills/veritas/SKILL.md
+```
+
+The agent sees the skill's description and loads it when a task calls for it. To load it yourself, mention `@veritas` in your prompt; OpenCode names a skill after the directory that holds its `SKILL.md`.
+
+### MCP server
+
+Add the server to `opencode.json` (or `opencode.jsonc`) in the project, under `mcp.servers`:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "veritas": {
+        "type": "local",
+        "command": ["npx", "-y", "-p", "@under18dev/veritas", "veritas-mcp", "--root", "/path/to/project"]
+      }
+    }
+  }
+}
+```
+
+`command` holds the executable and its arguments in one array. OpenCode starts the server in the workspace by default, so `--root` can be left out when the workspace is the project. Add `"disabled": true` to keep the entry without starting the server. The same entry can be added from the command line:
+
+```bash
+opencode mcp add veritas -- npx -y -p @under18dev/veritas veritas-mcp --root /path/to/project
+```
+
+The first `npx -y` downloads the package and may take longer than OpenCode's default startup timeout of 30 seconds. Install the package in the project (`npm install -D @under18dev/veritas`, then `"command": ["npx", "veritas-mcp"]`), or raise the server's `"timeout": { "startup": 120000 }` (in milliseconds).
+
+### The rest is the same
+
+The tools, the `--allow-write` flag, the approval of plans and the trust warning above apply to OpenCode as to any other client. OpenCode reads project instructions from `AGENTS.md`, and from `CLAUDE.md` in a directory without one, so rules you keep there for Claude Code apply too.

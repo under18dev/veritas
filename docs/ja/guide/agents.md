@@ -100,3 +100,49 @@ claude mcp add veritas -- npx -y -p @under18dev/veritas veritas-mcp --root /path
 ::: warning
 MCP サーバーは、プロジェクトのテストや関数を `npm test` と同じ信頼のもとで実行します。信頼できないリポジトリには使わないでください。[信頼できないリポジトリ](/ja/guide/untrusted-repositories)を参照してください。
 :::
+
+## OpenCode
+
+[OpenCode](https://opencode.ai) では、スキルと MCP サーバーの両方を使えます。
+
+### スキル
+
+OpenCode は `SKILL.md` のスキルを、プロジェクトの `.opencode/skills/` と、すべてのプロジェクト向けの `~/.config/opencode/skills/` から読み込みます。`.claude/skills/` と `.agents/skills/`（および `~/.claude/skills/`、`~/.agents/skills/`）も読むので、[上の手順](#入れ方)で Claude Code 用に入れたスキルは、そのまま OpenCode でも使えます。OpenCode だけに入れる場合は、次のとおりです。
+
+```bash
+mkdir -p .opencode/skills/veritas
+curl -fsSL https://raw.githubusercontent.com/under18dev/veritas/main/skills/veritas/SKILL.md \
+  -o .opencode/skills/veritas/SKILL.md
+```
+
+エージェントにはスキルの説明が見えていて、必要な作業のときに読み込みます。自分で読み込ませるには、プロンプトで `@veritas` と書きます。OpenCode は、`SKILL.md` を置いたディレクトリの名前をスキルの名前にします。
+
+### MCP サーバー
+
+プロジェクトの `opencode.json`（または `opencode.jsonc`）の `mcp.servers` に、サーバーを追加します。
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "veritas": {
+        "type": "local",
+        "command": ["npx", "-y", "-p", "@under18dev/veritas", "veritas-mcp", "--root", "/path/to/project"]
+      }
+    }
+  }
+}
+```
+
+`command` には、実行ファイルと引数を一つの配列で書きます。OpenCode は既定でワークスペースをカレントディレクトリにしてサーバーを起動するので、ワークスペースがプロジェクトそのものなら `--root` は省けます。`"disabled": true` を足すと、設定を残したままサーバーを起動しなくなります。同じ設定は、コマンドラインからも追加できます。
+
+```bash
+opencode mcp add veritas -- npx -y -p @under18dev/veritas veritas-mcp --root /path/to/project
+```
+
+最初の `npx -y` はパッケージをダウンロードするので、OpenCode の起動待ちの既定（30 秒）を超えることがあります。プロジェクトにパッケージを入れる（`npm install -D @under18dev/veritas` のうえで `"command": ["npx", "veritas-mcp"]` にする）か、サーバーの `"timeout": { "startup": 120000 }`（ミリ秒）で起動待ちを延ばしてください。
+
+### ほかは同じ
+
+ツール、`--allow-write`、計画の承認、上の信頼に関する注意は、ほかのクライアントと同じように OpenCode にも当てはまります。OpenCode はプロジェクトの指示を `AGENTS.md` から読み、`AGENTS.md` のないディレクトリでは `CLAUDE.md` を読むので、Claude Code 用にそこへ書いた決まりもそのまま効きます。
