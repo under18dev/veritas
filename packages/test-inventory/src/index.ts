@@ -11899,9 +11899,10 @@ function contextEscapes(fn: ts.SignatureDeclaration, checker: ts.TypeChecker, in
 
 /**
  * Whether the test itself sets a variable to a primitive right before an assertion reads it, so that nothing else can
- * have written it in between: the assertion is a statement of the test's own block, and the statements before it, back
- * to a plain assignment of a primitive literal to the variable (`hit = false;`), run straight on, with no call, `new`,
- * tagged template, `await`, `yield`, `delete`, condition, loop, `try` or other statement that may run code or skip any.
+ * have written it in between: the variable is a plain local of the file (see `plainLocalVariable`), the assertion is a
+ * statement of the test's own block, and every statement before it, back to the one setting the variable, is a plain
+ * assignment of a primitive literal to such a local (`hit = false;`), which runs no code. Any other statement may run
+ * code (a call, a coercion, a getter of a global) or skip some, so the variable may have been written there.
  */
 function overwrittenBefore(
   assertion: ts.CallExpression,
@@ -11913,7 +11914,13 @@ function overwrittenBefore(
   // Read first, as the subject (`expect(hit)`, `assert.equal(hit, …)`), by an assertion the statement starts with.
   const subject = assertion.arguments[0];
 
-  if (!ts.isBlock(body) || subject === undefined || skipValueWrappers(subject) !== read) return false;
+  if (
+    !ts.isBlock(body) ||
+    subject === undefined ||
+    skipValueWrappers(subject) !== read ||
+    !plainLocalVariable(read, checker)
+  )
+    return false;
   let chain: ts.Node = assertion;
 
   while (
@@ -11933,33 +11940,40 @@ function overwrittenBefore(
     const expression = skipParens(earlier.expression);
 
     if (
-      ts.isBinaryExpression(expression) &&
-      expression.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
-      ts.isIdentifier(expression.left) &&
-      checker.getSymbolAtLocation(expression.left) === symbol
-    )
-      return primitiveLiteral(expression.right);
-
-    // Anything that may run code, wait or write by another way.
-    if (
-      [expression, ...descendants(expression)].some(
-        (node) =>
-          ts.isCallExpression(node) ||
-          ts.isNewExpression(node) ||
-          ts.isTaggedTemplateExpression(node) ||
-          ts.isAwaitExpression(node) ||
-          ts.isYieldExpression(node) ||
-          ts.isDeleteExpression(node) ||
-          ts.isPropertyAccessExpression(node) ||
-          ts.isElementAccessExpression(node) ||
-          isFunctionLike(node) ||
-          ts.isClassExpression(node),
-      )
+      !ts.isBinaryExpression(expression) ||
+      expression.operatorToken.kind !== ts.SyntaxKind.EqualsToken ||
+      !ts.isIdentifier(expression.left) ||
+      !plainLocalVariable(expression.left, checker) ||
+      !primitiveLiteral(expression.right)
     )
       return false;
+
+    if (checker.getSymbolAtLocation(expression.left) === symbol) return true;
   }
 
   return false;
+}
+
+/**
+ * Whether a name is a plain local of its file: declared there only, by `let`, `var` or a parameter, not ambiently (a
+ * global such as `declare global { var hit }` or the DOM's `name` may be an accessor of the global object), in a file
+ * without a `with` (which may make it a member of anything).
+ */
+function plainLocalVariable(name: ts.Identifier, checker: ts.TypeChecker): boolean {
+  const source = name.getSourceFile();
+  const declarations = checker.getSymbolAtLocation(name)?.declarations ?? [];
+
+  return (
+    declarations.length > 0 &&
+    declarations.every(
+      (declaration) =>
+        declaration.getSourceFile() === source &&
+        !ambientDeclaration(declaration) &&
+        (ts.isVariableDeclaration(declaration) || ts.isParameter(declaration)) &&
+        ts.isIdentifier(declaration.name),
+    ) &&
+    !descendants(source).some(ts.isWithStatement)
+  );
 }
 
 /** Whether an expression is a literal of a primitive: a number, a string, `true`, `false` or `null`. */

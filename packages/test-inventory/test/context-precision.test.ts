@@ -4113,12 +4113,30 @@ describe('test contexts and ordinary helpers', () => {
         test('reset in a branch', () => { if (Math.random() > 2) hit = false; expect(hit).toBe(false); });
         test('call after the reset', () => { hit = false; new App().on(() => {}); expect(hit).toBe(false); });
         test('await after the reset', async () => { hit = false; await Promise.resolve(); expect(hit).toBe(false); });
+        let text = '';
+        const holder = { toString: () => { hit = true; return ''; } };
+        test('template after the reset', () => { hit = false; text = \`\${holder}\`; expect(hit).toBe(false); });
+        test('primitive set after the reset', () => { hit = false; text = 'x'; expect(hit).toBe(false); });
+      `,
+      'test/global-reset.test.ts': `
+        import { expect, test } from 'vitest';
+        import { App } from '../src/app';
+        declare global { var hit: boolean; }
+        new App().on(() => { hit = true; });
+        test('reset of an ambient global', () => { hit = false; expect(hit).toBe(false); });
       `,
     });
     const { tests } = inventory(root, vitest.recognition);
 
-    expect.soft(byName(tests, 'reset').suspicions).not.toContain('opaque_call');
-    for (const name of ['reset in a branch', 'call after the reset', 'await after the reset'])
+    for (const name of ['reset', 'primitive set after the reset'])
+      expect.soft(byName(tests, name).suspicions, name).not.toContain('opaque_call');
+    for (const name of [
+      'reset in a branch',
+      'call after the reset',
+      'await after the reset',
+      'template after the reset',
+      'reset of an ambient global',
+    ])
       expect.soft(byName(tests, name).suspicions, name).toContain('opaque_call');
   });
 });
