@@ -156,51 +156,55 @@ export function withoutCutSecretValue(
   if (longest === 0) return text;
   // What is removed reaches over every whole value it would cut into (`API_TOKEN` ending where `DB_SECRET`'s start
   // crosses the cut), and on over any that reaches into in turn: a value cut in part is no longer found whole.
-  const whole = secrets.flatMap((value) => occurrences(text, value));
-
   return cut === 'end'
-    ? text.slice(0, widenedStart(whole, text.length - longest))
-    : text.slice(widenedEnd(whole, longest));
+    ? text.slice(0, widenedStart(text, secrets, text.length - longest))
+    : text.slice(widenedEnd(text, secrets, longest));
 }
 
 /**
- * Where a span that ends the text starts once widened over every occurrence crossing its start, and on over any
- * crossing the start that one gives. In one pass from the occurrence that ends last: one that ends at or before the
- * start cannot cross it, nor can any after it, as the start only moves left.
+ * Where a span that ends the text starts once widened over every occurrence of a secret crossing its start, and on
+ * over any crossing the start that one gives (the transitive closure). Only the text around the start is searched: an
+ * occurrence of a value V crossing it starts less than |V| before it, so memory stays O(max |V|) whatever the length
+ * of the text. Each step moves the start left by at least one character (by |V| - 1 over a run of one repeated
+ * value), so time is O(n * values * |V|) at worst and linear in practice.
  */
-function widenedStart(found: [number, number][], from: number): number {
+function widenedStart(text: string, secrets: string[], from: number): number {
   let start = from;
 
-  for (const [at, to] of [...found].sort((a, b) => b[1] - a[1])) {
-    if (to <= start) break;
+  for (;;) {
+    let next = start;
 
-    if (at < start) start = at;
+    for (const value of secrets) {
+      // The first occurrence starting in (start - |V|, start) reaches furthest left.
+      const low = Math.max(0, start - value.length + 1);
+      const at = text.slice(low, start + value.length - 1).indexOf(value);
+
+      if (at >= 0 && low + at < next) next = low + at;
+    }
+
+    if (next === start) return start;
+    start = next;
   }
-
-  return start;
 }
 
 /** Where a span that starts the text ends once widened as `widenedStart` widens one at the other end. */
-function widenedEnd(found: [number, number][], from: number): number {
+function widenedEnd(text: string, secrets: string[], from: number): number {
   let end = from;
 
-  for (const [at, to] of [...found].sort((a, b) => a[0] - b[0])) {
-    if (at >= end) break;
+  for (;;) {
+    let next = end;
 
-    if (to > end) end = to;
+    for (const value of secrets) {
+      // The last occurrence starting in (end - |V|, end) reaches furthest right.
+      const low = Math.max(0, end - value.length + 1);
+      const at = text.slice(low, end + value.length - 1).lastIndexOf(value);
+
+      if (at >= 0 && low + at + value.length > next) next = low + at + value.length;
+    }
+
+    if (next === end) return end;
+    end = next;
   }
-
-  return end;
-}
-
-/** Where `value` occurs in `text`, each as its start and end. */
-function occurrences(text: string, value: string): [number, number][] {
-  const found: [number, number][] = [];
-
-  for (let at = text.indexOf(value); at >= 0; at = text.indexOf(value, at + 1))
-    found.push([at, at + value.length]);
-
-  return found;
 }
 
 /** Text without the start of any of `secrets` it ends with (a value cut after the text). */

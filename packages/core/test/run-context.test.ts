@@ -630,4 +630,16 @@ describe('output past maxOutputBytes', () => {
     // Linear work takes well under a tenth of this on a slow runner; the rescanning loop took seconds at 64k.
     expect(performance.now() - started).toBeLessThan(2000);
   });
+
+  it('widens what is removed at a cut without a list of the occurrences, at the output cap', () => {
+    // 10 MiB of `a` holds over ten million overlapping occurrences of the value; none of them is kept.
+    const text = 'a'.repeat(10 * 1024 * 1024);
+    const heap = process.memoryUsage().heapUsed;
+    const started = performance.now();
+
+    for (const cut of ['end', 'start'] as const)
+      expect(withoutCutSecretValue(text, cut, { API_TOKEN: 'aaaaaaaa' })).toBe('');
+    expect(performance.now() - started).toBeLessThan(5000);
+    expect(process.memoryUsage().heapUsed - heap).toBeLessThan(64 * 1024 * 1024);
+  });
 });
