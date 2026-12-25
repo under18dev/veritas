@@ -4810,7 +4810,7 @@ function helperInfo(body: ts.Node, ctx: Ctx): CallInfo {
   const info: CallInfo = {
     targets: [...bySymbol.values()],
     helperAsserts: analysis.assertions.length > 0 || analysis.helperAsserts,
-    opaque: analysis.opaque || defaultsMayRunProject(body.parent, ctx),
+    opaque: analysis.opaque,
     ...(analysis.assertionsUnknown ? { assertionsUnknown: true } : {}),
     observesDocument: analysis.observesDocument,
   };
@@ -4861,39 +4861,6 @@ function importsRunnerRuntime(source: ts.SourceFile): boolean {
 }
 
 /** The body of the function a call invokes, when that function is test code inside the root. */
-/**
- * Whether a parameter default of a helper (also one inside a destructured parameter) may run project code when it is
- * used: a call in it of project code, of a local function that reaches any, or of the standard library or a package
- * handed a value that may be project code (`function check(n = svc.price(1))`). Its body is read apart from them.
- */
-function defaultsMayRunProject(fn: ts.Node, ctx: Ctx): boolean {
-  if (!isFunctionLike(fn)) return false;
-  const defaults = fn.parameters.flatMap((parameter) => [
-    ...(parameter.initializer ? [parameter.initializer] : []),
-    ...(ts.isIdentifier(parameter.name) ? [] : patternDefaults(parameter.name)),
-  ]);
-
-  return defaults.some((initializer) =>
-    [initializer, ...descendants(initializer)].some((node) => {
-      if (ts.isTaggedTemplateExpression(node)) return true;
-
-      if (!ts.isCallExpression(node) && !ts.isNewExpression(node)) return false;
-      const callee = skipValueWrappers(node.expression);
-      const kind = calleeKind(ts.isPropertyAccessExpression(callee) ? callee.name : callee, ctx);
-
-      if (kind === 'local') return false;
-
-      return (
-        kind !== 'external' ||
-        (ts.isPropertyAccessExpression(callee) && mayBeProjectValue(callee.expression, ctx, new Set())) ||
-        (node.arguments ?? []).some((argument) =>
-          mayBeProjectValue(ts.isSpreadElement(argument) ? argument.expression : argument, ctx, new Set()),
-        )
-      );
-    }),
-  );
-}
-
 function helperBody(node: Invocation, ctx: Ctx): ts.Node | undefined {
   return helperBodyOf(calleeOf(node), ctx);
 }
@@ -12524,6 +12491,106 @@ function plainParameterUse(
 }
 
 /**
+ * Whether evaluating a parameter default may run project code, whatever value it gives: a call in it of project code,
+ * of a local function that reaches any, or of the standard library or a package handed a value that may be project
+ * code (`n = svc.price(1)`); a tagged template; a member read of a value that may be project code, which may be a getter
+ * (`n = svc.total`); and a coercion of one (`` `${svc}` ``, `svc + 1`, `+svc`).
+ */
+function defaultMayRunProject(initializer: ts.Expression, ctx: Ctx): boolean {
+  const { checker } = ctx;
+  const project = (value: ts.Expression) =>
+    !primitiveType(checker.getTypeAtLocation(value)) && mayBeProjectValue(value, ctx, new Set());
+
+  return [initializer, ...descendants(initializer)].some((node) => {
+    if (ts.isTaggedTemplateExpression(node)) return true;
+
+    if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node))
+      return !plainMemberRead(node, ctx) && project(node.expression);
+
+    if (ts.isTemplateSpan(node)) return project(node.expression);
+
+    if (ts.isBinaryExpression(node))
+      return (
+        !NON_COERCING_OPERATORS.has(node.operatorToken.kind) && (project(node.left) || project(node.right))
+      );
+
+    if (ts.isPrefixUnaryExpression(node)) return project(node.operand);
+
+    if (!ts.isCallExpression(node) && !ts.isNewExpression(node)) return false;
+    const callee = skipValueWrappers(node.expression);
+    const kind = calleeKind(ts.isPropertyAccessExpression(callee) ? callee.name : callee, ctx);
+
+    if (kind === 'local') return false;
+
+    return (
+      kind !== 'external' ||
+      (ts.isPropertyAccessExpression(callee) && mayBeProjectValue(callee.expression, ctx, new Set())) ||
+      (node.arguments ?? []).some((argument) =>
+        mayBeProjectValue(ts.isSpreadElement(argument) ? argument.expression : argument, ctx, new Set()),
+      )
+    );
+  });
+}
+
+/** Operators that run no code of their operands: identity comparisons, short-circuits and the comma. */
+const NON_COERCING_OPERATORS = new Set([
+  ts.SyntaxKind.EqualsEqualsEqualsToken,
+  ts.SyntaxKind.ExclamationEqualsEqualsToken,
+  ts.SyntaxKind.AmpersandAmpersandToken,
+  ts.SyntaxKind.BarBarToken,
+  ts.SyntaxKind.QuestionQuestionToken,
+  ts.SyntaxKind.CommaToken,
+  ts.SyntaxKind.EqualsToken,
+]);
+
+/**
+ * Whether a default inside a destructured parameter may be used for a call: unless the argument is an object or array
+ * literal holding, at that key or position, a value shown not to be `undefined`. A default deeper in the pattern, or
+ * one for an argument that is not such a literal, may be.
+ */
+function patternDefaultUsed(
+  element: ts.BindingElement,
+  argument: ts.Expression | null | undefined,
+  checker: ts.TypeChecker,
+): boolean {
+  const pattern = element.parent;
+  const value = argument ? skipValueWrappers(argument) : undefined;
+
+  if (value === undefined || !ts.isParameter(pattern.parent)) return true;
+
+  if (ts.isObjectBindingPattern(pattern) && ts.isObjectLiteralExpression(value)) {
+    const key = element.propertyName ?? element.name;
+
+    if (!ts.isIdentifier(key) && !ts.isStringLiteral(key)) return true;
+    // A spread may put the key back as `undefined`; the last property of a key is the one that counts.
+    const properties = value.properties.filter(
+      (property) =>
+        ts.isSpreadAssignment(property) ||
+        ((ts.isPropertyAssignment(property) || ts.isShorthandPropertyAssignment(property)) &&
+          (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name)) &&
+          property.name.text === key.text),
+    );
+    const found = properties[properties.length - 1];
+
+    if (found === undefined || ts.isSpreadAssignment(found) || !ts.isPropertyAssignment(found)) return true;
+    const given = found.initializer;
+
+    return mayBeUndefined(given, checker);
+  }
+
+  if (ts.isArrayBindingPattern(pattern) && ts.isArrayLiteralExpression(value)) {
+    const index = pattern.elements.indexOf(element);
+
+    if (value.elements.slice(0, index + 1).some(ts.isSpreadElement)) return true;
+    const given = value.elements[index];
+
+    return given === undefined || ts.isOmittedExpression(given) || mayBeUndefined(given, checker);
+  }
+
+  return true;
+}
+
+/**
  * Whether a call hands a local helper a value that may be project code, to a parameter the helper may run code of
  * (`function checkObj(o) { o.price(1) }` called as `checkObj(svc)`): what that runs, the helper's analysis does not
  * resolve. A value may be project code unless it is shown not to be (see `mayBeProjectValue`); a parameter may run it
@@ -12630,13 +12697,20 @@ function projectValueCalledThroughParameter(node: Invocation, body: ts.Node, ctx
   // A default inside a destructured parameter (`function check({ o = svc } = {})`, `([a = svc])`) is the value
   // whenever what is destructured lacks it, which is not known from the call: one that may be project code, or whose
   // evaluation may run some, may be what the helper uses.
-  const patternDefault = (initializer: ts.Expression) =>
-    !inertEvaluation(initializer, ctx) ||
-    (!builtinValue(initializer, checker) && mayBeProjectValue(initializer, ctx, new Set()));
+  // Only one that may be used for this call (see `patternDefaultUsed`).
+  const patternDefault = (initializer: ts.Expression, argument: ts.Expression | null | undefined) =>
+    patternDefaultUsed(initializer.parent as ts.BindingElement, argument, checker) &&
+    (!inertEvaluation(initializer, ctx) ||
+      defaultMayRunProject(initializer, ctx) ||
+      (!builtinValue(initializer, checker) && mayBeProjectValue(initializer, ctx, new Set())));
 
   if (
     fn.parameters.some(
-      (parameter) => !ts.isIdentifier(parameter.name) && patternDefaults(parameter.name).some(patternDefault),
+      (parameter, index) =>
+        !ts.isIdentifier(parameter.name) &&
+        patternDefaults(parameter.name).some((initializer) =>
+          patternDefault(initializer, index < position || exact ? landed[index] : null),
+        ),
     )
   )
     return true;
@@ -12651,7 +12725,7 @@ function projectValueCalledThroughParameter(node: Invocation, body: ts.Node, ctx
     if (argument !== undefined && argument !== null && !mayBeUndefined(argument, checker)) return false;
     const value = parameter.initializer;
 
-    if (!inertEvaluation(value, ctx)) return true;
+    if (!inertEvaluation(value, ctx) || defaultMayRunProject(value, ctx)) return true;
 
     if (builtinValue(value, checker) || !mayBeProjectValue(value, ctx, new Set())) return false;
 

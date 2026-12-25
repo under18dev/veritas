@@ -3547,4 +3547,49 @@ describe('test contexts and ordinary helpers', () => {
       expect.soft(byName(tests, name).suspicions, name).toContain('opaque_call');
     expect.soft(byName(tests, 'read-only callback').suspicions).not.toContain('opaque_call');
   });
+
+  it('judges for each call whether a parameter default that may run project code is used', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'src/order.ts': 'export const order = { get total() { return 2; } };\n',
+      'test/default-used.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        import { order } from '../src/order';
+        function check(n = svc.price(1)) { expect(n).toBe(2); }
+        function pattern({ n = svc.price(1) }: any = {}) { expect(n).toBe(2); }
+        function getter(n = order.total) { expect(n).toBe(2); }
+        function template(s = \`\${svc}\`) { expect(s).toBe('x'); }
+        function plus(n = (svc as any) + 1) { expect(n).toBe(2); }
+        function pick({ total }: any = order) { expect(total).toBe(2); }
+        let absent: any;
+        test('argument given', () => { check(2); });
+        test('pattern key given', () => { pattern({ n: 2 }); });
+        test('getter given', () => { getter(2); });
+        test('missing argument', () => { check(); });
+        test('argument that may be undefined', () => { check(absent); });
+        test('pattern key missing', () => { pattern({}); });
+        test('getter in a default', () => { getter(); });
+        test('template in a default', () => { template(); });
+        test('coercion in a default', () => { plus(); });
+        test('destructured from a project value', () => { pick(); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of ['argument given', 'pattern key given', 'getter given']) {
+      expect.soft(byName(tests, name).suspicions, name).not.toContain('opaque_call');
+      expect.soft(byName(tests, name).suspicions, name).toContain('target_not_called');
+    }
+    for (const name of [
+      'missing argument',
+      'argument that may be undefined',
+      'pattern key missing',
+      'getter in a default',
+      'template in a default',
+      'coercion in a default',
+      'destructured from a project value',
+    ])
+      expect.soft(byName(tests, name).suspicions, name).toContain('opaque_call');
+  });
 });
