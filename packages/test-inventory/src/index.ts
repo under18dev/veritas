@@ -12097,7 +12097,14 @@ function assertionReadsProjectSideEffect(
     if (!symbol) return false;
 
     for (const node of descendants(source)) {
-      if (!ts.isIdentifier(node) || node === name || checker.getSymbolAtLocation(node) !== symbol) continue;
+      // A name in a type (`ReturnType<typeof write>`) holds nothing at run time.
+      if (
+        !ts.isIdentifier(node) ||
+        node === name ||
+        inTypePosition(node) ||
+        checker.getSymbolAtLocation(node) !== symbol
+      )
+        continue;
 
       const handing = handingCall(node);
 
@@ -12203,6 +12210,7 @@ function assertionReadsProjectSideEffect(
         (node) =>
           ts.isIdentifier(node) &&
           node !== name &&
+          !inTypePosition(node) &&
           (ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
             ? checker.getShorthandAssignmentValueSymbol(node.parent)
             : checker.getSymbolAtLocation(node)) === symbol,
@@ -13198,6 +13206,46 @@ function inertEvaluation(expression: ts.Expression, ctx: Ctx): boolean {
         // A shorthand reads a name; a method or accessor is defined, not run.
         return true;
       });
+
+    // A class written in place runs, where it is written, only its `extends` clause, computed names, static field
+    // initializers, static blocks and decorators; its constructor, methods and instance fields run later, if at all.
+    if (ts.isClassExpression(value)) {
+      if ((ts.getDecorators(value) ?? []).length > 0) return false;
+      const heritage = (value.heritageClauses ?? []).flatMap((clause) =>
+        clause.token === ts.SyntaxKind.ExtendsKeyword ? clause.types.map((type) => type.expression) : [],
+      );
+
+      return (
+        heritage.every((base) => inert(base) && notProject(base)) &&
+        value.members.every((member) => {
+          if (ts.isClassStaticBlockDeclaration(member)) return false;
+
+          if (ts.canHaveDecorators(member) && (ts.getDecorators(member) ?? []).length > 0) return false;
+
+          if (member.name && ts.isComputedPropertyName(member.name))
+            if (!(inert(member.name.expression) && notProject(member.name.expression))) return false;
+          const isStatic = ts.canHaveModifiers(member)
+            ? (ts.getModifiers(member) ?? []).some(
+                (modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword,
+              )
+            : false;
+
+          // A static field is set, its initializer run, where the class is: only what runs no call at all.
+          if (ts.isPropertyDeclaration(member) && isStatic && member.initializer)
+            return (
+              inert(member.initializer) &&
+              ![member.initializer, ...descendants(member.initializer)].some(
+                (node) =>
+                  ts.isCallExpression(node) ||
+                  ts.isNewExpression(node) ||
+                  ts.isTaggedTemplateExpression(node),
+              )
+            );
+
+          return true;
+        })
+      );
+    }
 
     if (ts.isAwaitExpression(value)) {
       if (!inert(value.expression)) return false;
@@ -14241,7 +14289,7 @@ function containerUsesStore(name: ts.Identifier, ctx: Ctx, seen: Set<ts.Node>, h
         ts.isShorthandPropertyAssignment(parent) ||
         ts.isArrayLiteralExpression(parent)
       )
-        return !literalHandedToLibrary(parent, ctx, seen, held ?? checker.getTypeAtLocation(node));
+        return !literalHandedToLibrary(parent, ctx, seen, held ?? checker.getTypeAtLocation(node), chain);
 
       return true;
     }
@@ -14296,6 +14344,15 @@ function standardCall(call: ts.CallExpression, name: string, checker: ts.TypeChe
   return declarations !== undefined && declarations.length > 0 && declarations.every(defaultLibrary);
 }
 
+/** Whether a value of a type may be a function: one with call signatures, or of a type not known. */
+function mayBeCallable(type: ts.Type): boolean {
+  if (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter)) return true;
+
+  if (type.isUnionOrIntersection()) return type.types.some(mayBeCallable);
+
+  return type.getCallSignatures().length > 0;
+}
+
 /** Whether spreading a value of a type gives only primitives (`...[1, 2]`, a `number[]`). */
 function spreadsPrimitives(type: ts.Type, checker: ts.TypeChecker): boolean {
   if (!checker.isArrayType(type) && !checker.isTupleType(type)) return false;
@@ -14306,13 +14363,16 @@ function spreadsPrimitives(type: ts.Type, checker: ts.TypeChecker): boolean {
 
 /**
  * Whether the literal holding a node (the outermost of nested object and array literals) is an argument of a call or
- * `new` of the standard library or a package, handed no project code otherwise.
+ * `new` of the standard library or a package, handed no project code otherwise, and holds nothing that call may run
+ * with the container in reach (see `inertLiteral`).
  */
 function literalHandedToLibrary(
   node: ts.Node,
   ctx: Ctx,
   seen: Set<ts.Node>,
   held: ts.Type | undefined,
+  // The container itself, where it sits in the literal.
+  container: ts.Node,
 ): boolean {
   let literal: ts.Node = node;
 
@@ -14382,9 +14442,61 @@ function literalHandedToLibrary(
     if (key === 'body' && (held === undefined || mayBeStream(held))) return false;
   }
 
-  return (call.arguments ?? []).every(
-    (argument) => argument === literal || !mayBeProjectValue(argument, ctx, seen),
+  return (
+    inertLiteral(literal, container, ctx) &&
+    (call.arguments ?? []).every(
+      (argument) => argument === literal || !mayBeProjectValue(argument, ctx, seen),
+    )
   );
+}
+
+/**
+ * Whether a literal holding a container holds nothing a call it is handed to may run with the container in reach
+ * (`JSON.stringify({ holder, toJSON() { this.holder.svc = svc; } })`): only plain properties with a name written out
+ * and elements, each the container, a nested literal of the same kind, or a value that may not be a function. A
+ * method, an accessor, a computed name or a spread may be anything.
+ */
+function inertLiteral(literal: ts.Node, container: ts.Node, ctx: Ctx): boolean {
+  const value = (expression: ts.Expression): boolean => {
+    const inner = skipValueWrappers(expression);
+
+    if (
+      contains(inner, container) &&
+      !ts.isObjectLiteralExpression(inner) &&
+      !ts.isArrayLiteralExpression(inner)
+    )
+      return true;
+
+    if (ts.isObjectLiteralExpression(inner) || ts.isArrayLiteralExpression(inner))
+      return inertLiteral(inner, container, ctx);
+
+    // Only a function in it is run with the literal as `this` (`toJSON`), the container in reach; another value,
+    // project code or not, is run on itself and gets nothing of the literal.
+    return (
+      !isFunctionLike(inner) &&
+      !ts.isClassExpression(inner) &&
+      !mayBeCallable(ctx.checker.getTypeAtLocation(inner))
+    );
+  };
+  const inner = skipValueWrappers(literal as ts.Expression);
+
+  if (ts.isArrayLiteralExpression(inner))
+    return inner.elements.every(
+      (element) => ts.isOmittedExpression(element) || (!ts.isSpreadElement(element) && value(element)),
+    );
+
+  if (!ts.isObjectLiteralExpression(inner)) return false;
+
+  return inner.properties.every((property) => {
+    if (ts.isShorthandPropertyAssignment(property))
+      return !property.objectAssignmentInitializer && value(property.name);
+
+    return (
+      ts.isPropertyAssignment(property) &&
+      !ts.isComputedPropertyName(property.name) &&
+      value(property.initializer)
+    );
+  });
 }
 
 /** Calls of the standard library that read the values they are given and keep none of them. */

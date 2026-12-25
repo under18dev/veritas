@@ -4139,4 +4139,80 @@ describe('test contexts and ordinary helpers', () => {
     ])
       expect.soft(byName(tests, name).suspicions, name).toContain('opaque_call');
   });
+
+  it('takes a container in a literal handed to a copying call as escaping when the literal may run code', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/copied-literal.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        function check(o) { expect(o.price(1)).toBe(2); }
+        const withMethod: any = {};
+        JSON.stringify({ holder: withMethod, toJSON() { (this as any).holder.svc = svc; return null; } });
+        const withSpread: any = {};
+        const extra: any = {};
+        JSON.stringify({ withSpread, ...extra });
+        const plain: any = {};
+        JSON.stringify({ plain, n: 1 });
+        test('literal with a method', () => { check(withMethod.svc); });
+        test('literal with a spread', () => { check(withSpread.svc); });
+        test('literal of plain members', () => { check(plain.svc); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of ['literal with a method', 'literal with a spread'])
+      expect.soft(byName(tests, name).suspicions, name).toContain('opaque_call');
+    expect.soft(byName(tests, 'literal of plain members').suspicions).not.toContain('opaque_call');
+  });
+
+  it('evaluates a class written in place only where it runs then', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/class-argument.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        function take(c: unknown) { expect(1).toBe(1); }
+        test('empty class', () => { take(class {}); });
+        test('class with deferred members', () => { take(class { n = svc.price(1); m() { return svc.price(1); } }); });
+        test('class extending a project value', () => { take(class extends (svc as any).Base {}); });
+        test('class with a static call', () => { take(class { static x = svc.price(1); }); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    expect.soft(byName(tests, 'empty class').suspicions).toContain('target_not_called');
+    for (const name of ['empty class', 'class with deferred members'])
+      expect.soft(byName(tests, name).suspicions, name).not.toContain('opaque_call');
+    for (const name of ['class extending a project value', 'class with a static call'])
+      expect.soft(byName(tests, name).suspicions, name).toContain('opaque_call');
+  });
+
+  it('takes no name in a type as holding a closure', () => {
+    const root = tempProject({
+      'src/app.ts': 'export class App { on(handler: unknown) { void handler; } }\n',
+      'test/type-reference.test.ts': `
+        import { expect, test } from 'vitest';
+        import { App } from '../src/app';
+        let hit = false;
+        function write() { hit = true; }
+        const result: ReturnType<typeof write> = undefined;
+        new App().on(result);
+        test('named in a type', () => { expect(hit).toBe(false); });
+      `,
+      'test/value-reference.test.ts': `
+        import { expect, test } from 'vitest';
+        import { App } from '../src/app';
+        let hit = false;
+        function write() { hit = true; }
+        const held = [write];
+        new App().on(held);
+        test('held as a value', () => { expect(hit).toBe(false); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    expect.soft(byName(tests, 'named in a type').suspicions).not.toContain('opaque_call');
+    expect.soft(byName(tests, 'held as a value').suspicions).toContain('opaque_call');
+  });
 });
