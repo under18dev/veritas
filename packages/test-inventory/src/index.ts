@@ -2729,7 +2729,7 @@ function assertionReach(
     subject &&
     !isFunctionLike(skipParens(subject)) &&
     isExpectCall(assertion) &&
-    matcherNames(assertion).some((name) => MOCK_MATCHER.test(name))
+    matcherNames(assertion, true).some((name) => MOCK_MATCHER.test(name))
   )
     addRoot(subject, [], 0);
 
@@ -2997,8 +2997,10 @@ const RUNNING_ASSERTIONS = new Set([
  * `expect(fn).to.throw()`), or an assert method that calls it (`assert.throws(fn, /bad/)`).
  */
 function runsCallback(assertion: ts.CallExpression): boolean {
+  // Only a matcher that is called runs it (`expect(fn).not.toThrow()`); one only read (`typeof expect(fn).toThrow`)
+  // runs nothing.
   if (
-    matcherNames(assertion).some(
+    matcherNames(assertion, true).some(
       (name) => name.startsWith('toThrow') || name === 'throw' || name === 'throws',
     )
   )
@@ -7564,6 +7566,26 @@ const DEFERRING = new Set([
 
 type Registration = { name?: string; callback?: ts.Expression; modifiers: TestCaseType['modifiers'] };
 
+/**
+ * Whether a test registration surely does not run: it, or a suite registered around it, is `skip` or `todo`
+ * (`it.skip`, `xit`, `it.todo`, `describe.skip`), not on a condition (see `conditionalRegistration`).
+ */
+function surelyNotRun(test: ts.CallExpression): boolean {
+  for (let current: ts.Node = test; !ts.isSourceFile(current); current = current.parent) {
+    if (!ts.isCallExpression(current)) continue;
+    const found = current === test ? testRegistration(current) : describeRegistration(current);
+
+    if (
+      found !== undefined &&
+      !conditionalRegistration(current) &&
+      found.modifiers.some((modifier) => modifier === 'skip' || modifier === 'todo')
+    )
+      return true;
+  }
+
+  return false;
+}
+
 /** Whether a registration runs only on a condition the runner checks: `test.skipIf(cond)(...)`, `describe.runIf(cond)(...)`. */
 function conditionalRegistration(node: ts.CallExpression): boolean {
   const factory = registrationFactory(node);
@@ -11760,32 +11782,36 @@ function contextUseUnfollowed(
 
     if (ts.isCallExpression(chain.parent) && chain.parent.expression === chain) return false;
 
-    // `ctx instanceof Foo` hands the context to `Foo[Symbol.hasInstance]`, which may be anything but a class of the
-    // standard library's.
-    let operand: ts.Node = chain;
-
-    while (ts.isParenthesizedExpression(operand.parent)) operand = operand.parent;
-    const check = operand.parent;
-
-    if (
-      ts.isBinaryExpression(check) &&
-      check.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword &&
-      check.left === operand
-    ) {
-      const right = skipValueWrappers(check.right);
-      const declarations = ts.isIdentifier(right)
-        ? (checker.getSymbolAtLocation(right)?.declarations ?? [])
-        : [];
-
-      // Only TypeScript's own default library (`lib.*.d.ts`): a package's or a hand-written `.d.ts` may declare a class
-      // whose `Symbol.hasInstance` is anything.
-      return !(declarations.length > 0 && declarations.every((declaration) => defaultLibrary(declaration)));
-    }
+    // `ctx instanceof Foo` hands the context to `Foo[Symbol.hasInstance]` (see `handedToHasInstance`).
+    if (handedToHasInstance(chain, checker)) return true;
 
     // The context itself or a member read only as a value (`void ctx`, `typeof ctx`, `if (ctx)`, `t.name` in a
     // template): nothing goes anywhere.
     return !primitiveUse(chain);
   });
+}
+
+/**
+ * Whether a value is the left of an `instanceof` whose right may be anything but a class of TypeScript's own default
+ * library (`lib.*.d.ts`), so that the value is handed to its `Symbol.hasInstance`: a package's or a hand-written
+ * `.d.ts`, or a class of the project or the test files, may declare one that does anything with it.
+ */
+function handedToHasInstance(node: ts.Node, checker: ts.TypeChecker): boolean {
+  let operand: ts.Node = node;
+
+  while (ts.isParenthesizedExpression(operand.parent)) operand = operand.parent;
+  const check = operand.parent;
+
+  if (
+    !ts.isBinaryExpression(check) ||
+    check.operatorToken.kind !== ts.SyntaxKind.InstanceOfKeyword ||
+    check.left !== operand
+  )
+    return false;
+  const right = skipValueWrappers(check.right);
+  const declarations = ts.isIdentifier(right) ? (checker.getSymbolAtLocation(right)?.declarations ?? []) : [];
+
+  return !(declarations.length > 0 && declarations.every((declaration) => defaultLibrary(declaration)));
 }
 
 /**
@@ -12100,9 +12126,14 @@ function assertionReadsProjectSideEffect(
         if (runner.setup.has(hook)) return encloses;
         const start = body.parent.getStart();
         // A test registered in the scope before the analysed one.
+        // One known not to run (`it.skip`, `xit`, `it.todo`, in a `describe.skip`) is no evidence; one skipped only
+        // on a condition (`skipIf(cond)`, `runIf(cond)`) may have run.
         const earlierTest = descendants(scope).some(
           (each) =>
-            ts.isCallExpression(each) && each.getEnd() < start && testRegistration(each) !== undefined,
+            ts.isCallExpression(each) &&
+            each.getEnd() < start &&
+            testRegistration(each) !== undefined &&
+            !surelyNotRun(each),
         );
 
         // A teardown hook runs after a test: before the analysed one only when another test of its scope ran first
@@ -13802,7 +13833,11 @@ function containerUsesStore(name: ts.Identifier, ctx: Ctx, seen: Set<ts.Node>, h
 
       while (valueWrapper(outer.parent)) outer = outer.parent;
 
-      if (primitiveType(checker.getTypeAtLocation(call)) || primitiveUse(outer)) return false;
+      if (
+        primitiveType(checker.getTypeAtLocation(call)) ||
+        (primitiveUse(outer) && !handedToHasInstance(outer, checker))
+      )
+        return false;
       const user = outer.parent;
 
       // Or only read by an assertion (`expect(holder.get(k)).toBe(1)`).
@@ -13849,8 +13884,9 @@ function containerUsesStore(name: ts.Identifier, ctx: Ctx, seen: Set<ts.Node>, h
       if (assignment && (parent as ts.BinaryExpression).operatorToken.kind === ts.SyntaxKind.EqualsToken)
         return false;
 
-      // Read only as a value (`if (holder)`, `typeof holder`).
-      if (primitiveUse(chain)) return false;
+      // Read only as a value (`if (holder)`, `typeof holder`), not handed to a `Symbol.hasInstance` that is not the
+      // standard library's (`holder instanceof Foo`).
+      if (primitiveUse(chain) && !handedToHasInstance(chain, checker)) return false;
 
       // Called itself: a function or class written here keeps what it is called with only through writes to its name,
       // which are uses judged here too; any other (`done()`) only when called with nothing that may be project code.
@@ -13916,7 +13952,11 @@ function containerUsesStore(name: ts.Identifier, ctx: Ctx, seen: Set<ts.Node>, h
     if (argumentOf(parent)) return handedOn(parent);
 
     // A member read that gives a primitive, or read only as a value.
-    if (primitiveType(checker.getTypeAtLocation(chain)) || primitiveUse(chain)) return false;
+    if (
+      primitiveType(checker.getTypeAtLocation(chain)) ||
+      (primitiveUse(chain) && !handedToHasInstance(chain, checker))
+    )
+      return false;
 
     // A member that is an object, handed on, aliased, spread or put anywhere: it may be shared with the container.
     return true;
@@ -16487,14 +16527,19 @@ function assertingHelpers(source: ts.SourceFile): Map<ts.Node, Set<number>> {
 }
 
 /** Names chained on an assertion: `expect(x).not.toThrow(e)` gives `not`, `toThrow`. */
-function matcherNames(assertion: ts.CallExpression): string[] {
+function matcherNames(
+  assertion: ts.CallExpression,
+  // Only the members that are called (`toThrow` in `expect(fn).not.toThrow()`), not those only read.
+  calledOnly = false,
+): string[] {
   const names: string[] = [];
 
   for (let current: ts.Node = assertion; ; ) {
     const parent = current.parent;
 
     if (ts.isPropertyAccessExpression(parent) && parent.expression === current) {
-      names.push(parent.name.text);
+      if (!calledOnly || (ts.isCallExpression(parent.parent) && parent.parent.expression === parent))
+        names.push(parent.name.text);
       current = parent;
     } else if (ts.isCallExpression(parent) && parent.expression === current) current = parent;
     else if (ts.isAwaitExpression(parent)) current = parent;

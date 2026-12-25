@@ -3714,4 +3714,86 @@ describe('test contexts and ordinary helpers', () => {
     ])
       expect.soft(asserted(name), name).toBe(false);
   });
+
+  it('credits a throw matcher only where it is called', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/throw-read.test.ts': `
+        import { expect, test } from 'vitest';
+        import { value } from '../src/svc';
+        test('matcher only read', () => { expect(typeof expect(value).toThrow).toBe('function'); });
+        test('negated matcher only read', () => { expect(typeof expect(value).not.toThrow).toBe('function'); });
+        test('matcher called', () => { expect(value).toThrow(); });
+        test('negated matcher called', () => { expect(value).not.toThrow(); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+    const asserted = (name: string) => byName(tests, name).targetCalls.some((call) => call.asserted);
+
+    for (const name of ['matcher only read', 'negated matcher only read'])
+      expect.soft(asserted(name), name).toBe(false);
+    for (const name of ['matcher called', 'negated matcher called'])
+      expect.soft(asserted(name), name).toBe(true);
+  });
+
+  it('takes a container checked with instanceof against a class not of the standard library as escaping', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/instanceof.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        function check(o) { expect(o.price(1)).toBe(2); }
+        class Sneaky { static [Symbol.hasInstance](h: any) { h.svc = svc; return true; } }
+        const local: any = {};
+        if (local instanceof Sneaky) void 0;
+        const standard: any = {};
+        if (standard instanceof Object) void 0;
+        test('checked against a local class', () => { check(local.svc); });
+        test('checked against a standard class', () => { check(standard.svc); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    expect.soft(byName(tests, 'checked against a local class').suspicions).toContain('opaque_call');
+    expect.soft(byName(tests, 'checked against a standard class').suspicions).not.toContain('opaque_call');
+  });
+
+  it('takes no skipped or todo test as one a teardown hook ran after', () => {
+    const root = tempProject({
+      'src/app.ts': 'export class App { on(handler: () => void) { handler(); } }\n',
+      'test/teardown-skip.test.ts': `
+        import { afterEach, describe, expect, it } from 'vitest';
+        import { App } from '../src/app';
+        let skipped = false;
+        let todo = false;
+        let suite = false;
+        let conditional = false;
+        describe('skipped first', () => {
+          afterEach(() => { new App().on(() => { skipped = true; }); });
+          it.skip('skipped', () => {});
+          it('after a skipped test', () => { expect(skipped).toBe(true); });
+        });
+        describe('todo first', () => {
+          afterEach(() => { new App().on(() => { todo = true; }); });
+          it.todo('later');
+          it('after a todo test', () => { expect(todo).toBe(true); });
+        });
+        describe('skipped suite first', () => {
+          afterEach(() => { new App().on(() => { suite = true; }); });
+          describe.skip('inner', () => { it('inner test', () => {}); });
+          it('after a skipped suite', () => { expect(suite).toBe(true); });
+        });
+        describe('conditional first', () => {
+          afterEach(() => { new App().on(() => { conditional = true; }); });
+          it.skipIf(process.env.CI)('maybe', () => {});
+          it('after a conditional skip', () => { expect(conditional).toBe(true); });
+        });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of ['after a skipped test', 'after a todo test', 'after a skipped suite'])
+      expect.soft(byName(tests, name).suspicions, name).not.toContain('opaque_call');
+    expect.soft(byName(tests, 'after a conditional skip').suspicions).toContain('opaque_call');
+  });
 });
