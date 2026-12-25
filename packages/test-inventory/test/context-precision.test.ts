@@ -4078,4 +4078,47 @@ describe('test contexts and ordinary helpers', () => {
     for (const name of ['constant beside a direct call', 'constant beside an export'])
       expect.soft(byName(tests, name).suspicions, name).toContain('opaque_call');
   });
+
+  it('takes a container in a substitution of a tagged template as handed to the tag', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/tagged.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        function check(o) { expect(o.price(1)).toBe(2); }
+        function fill(strings: TemplateStringsArray, h: any) { h.svc = svc; return ''; }
+        const tagged: any = {};
+        fill\`\${tagged}\`;
+        const plain: any = {};
+        void \`\${plain}\`;
+        test('tagged template', () => { check(tagged.svc); });
+        test('template without a tag', () => { check(plain.svc); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    expect.soft(byName(tests, 'tagged template').suspicions).toContain('opaque_call');
+    expect.soft(byName(tests, 'template without a tag').suspicions).not.toContain('opaque_call');
+  });
+
+  it('takes a variable the test sets to a primitive right before its assertion as not written by a closure', () => {
+    const root = tempProject({
+      'src/app.ts': 'export class App { on(handler: () => void) { handler(); } }\n',
+      'test/reset.test.ts': `
+        import { expect, test } from 'vitest';
+        import { App } from '../src/app';
+        let hit = false;
+        new App().on(() => { hit = true; });
+        test('reset', () => { hit = false; expect(hit).toBe(false); });
+        test('reset in a branch', () => { if (Math.random() > 2) hit = false; expect(hit).toBe(false); });
+        test('call after the reset', () => { hit = false; new App().on(() => {}); expect(hit).toBe(false); });
+        test('await after the reset', async () => { hit = false; await Promise.resolve(); expect(hit).toBe(false); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    expect.soft(byName(tests, 'reset').suspicions).not.toContain('opaque_call');
+    for (const name of ['reset in a branch', 'call after the reset', 'await after the reset'])
+      expect.soft(byName(tests, name).suspicions, name).toContain('opaque_call');
+  });
 });

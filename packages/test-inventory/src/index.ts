@@ -5389,6 +5389,7 @@ function mockHolding(
   // depends on that guess, so it is not kept; the variable the cycle started from is decided in full.
   if (deciding.has(declaration)) {
     cycleSeen = true;
+    provisionalAnswers++;
 
     return undefined;
   }
@@ -8396,7 +8397,11 @@ function runnerDeclarationFile(fileName: string): boolean {
  * function, or another name), and a re-export of the runner's module to the export it names.
  */
 function resolveBinding(name: ts.Identifier): string {
-  if (resolvingBindings.has(name)) return NOT_RUNNER;
+  if (resolvingBindings.has(name)) {
+    provisionalAnswers++;
+
+    return NOT_RUNNER;
+  }
   resolvingBindings.add(name);
 
   try {
@@ -11220,7 +11225,11 @@ function nameRebound(identifier: ts.Identifier): boolean {
   const source = identifier.getSourceFile();
 
   // Asked while this file's writes are being read (an alias followed from inside that scan): not known yet.
-  if (computingGlobals.has(source)) return true;
+  if (computingGlobals.has(source)) {
+    provisionalAnswers++;
+
+    return true;
+  }
   const symbol = runnerChecker?.getSymbolAtLocation(identifier);
   const names = globalWrites(source);
 
@@ -11257,7 +11266,11 @@ function globalName(identifier: ts.Identifier): boolean {
  * made from a string (see `globalWrites`). Whether it was is unknown.
  */
 function globalMaybeRebound(identifier: ts.Identifier): boolean {
-  if (computingGlobals.has(identifier.getSourceFile())) return true;
+  if (computingGlobals.has(identifier.getSourceFile())) {
+    provisionalAnswers++;
+
+    return true;
+  }
 
   return globalName(identifier) && globalWrites(identifier.getSourceFile()).escaped;
 }
@@ -11885,6 +11898,88 @@ function contextEscapes(fn: ts.SignatureDeclaration, checker: ts.TypeChecker, in
 }
 
 /**
+ * Whether the test itself sets a variable to a primitive right before an assertion reads it, so that nothing else can
+ * have written it in between: the assertion is a statement of the test's own block, and the statements before it, back
+ * to a plain assignment of a primitive literal to the variable (`hit = false;`), run straight on, with no call, `new`,
+ * tagged template, `await`, `yield`, `delete`, condition, loop, `try` or other statement that may run code or skip any.
+ */
+function overwrittenBefore(
+  assertion: ts.CallExpression,
+  read: ts.Identifier,
+  symbol: ts.Symbol,
+  body: ts.Node,
+  checker: ts.TypeChecker,
+): boolean {
+  // Read first, as the subject (`expect(hit)`, `assert.equal(hit, …)`), by an assertion the statement starts with.
+  const subject = assertion.arguments[0];
+
+  if (!ts.isBlock(body) || subject === undefined || skipValueWrappers(subject) !== read) return false;
+  let chain: ts.Node = assertion;
+
+  while (
+    (ts.isPropertyAccessExpression(chain.parent) || ts.isCallExpression(chain.parent)) &&
+    chain.parent.expression === chain
+  )
+    chain = chain.parent;
+  const statement = chain.parent;
+
+  if (!ts.isExpressionStatement(statement) || statement.parent !== body) return false;
+  const index = body.statements.indexOf(statement);
+
+  for (let at = index - 1; at >= 0; at--) {
+    const earlier = body.statements[at] as ts.Statement;
+
+    if (!ts.isExpressionStatement(earlier)) return false;
+    const expression = skipParens(earlier.expression);
+
+    if (
+      ts.isBinaryExpression(expression) &&
+      expression.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      ts.isIdentifier(expression.left) &&
+      checker.getSymbolAtLocation(expression.left) === symbol
+    )
+      return primitiveLiteral(expression.right);
+
+    // Anything that may run code, wait or write by another way.
+    if (
+      [expression, ...descendants(expression)].some(
+        (node) =>
+          ts.isCallExpression(node) ||
+          ts.isNewExpression(node) ||
+          ts.isTaggedTemplateExpression(node) ||
+          ts.isAwaitExpression(node) ||
+          ts.isYieldExpression(node) ||
+          ts.isDeleteExpression(node) ||
+          ts.isPropertyAccessExpression(node) ||
+          ts.isElementAccessExpression(node) ||
+          isFunctionLike(node) ||
+          ts.isClassExpression(node),
+      )
+    )
+      return false;
+  }
+
+  return false;
+}
+
+/** Whether an expression is a literal of a primitive: a number, a string, `true`, `false` or `null`. */
+function primitiveLiteral(expression: ts.Expression): boolean {
+  const value = skipParens(expression);
+
+  return (
+    ts.isNumericLiteral(value) ||
+    ts.isStringLiteral(value) ||
+    ts.isNoSubstitutionTemplateLiteral(value) ||
+    value.kind === ts.SyntaxKind.TrueKeyword ||
+    value.kind === ts.SyntaxKind.FalseKeyword ||
+    value.kind === ts.SyntaxKind.NullKeyword ||
+    (ts.isPrefixUnaryExpression(value) &&
+      value.operator === ts.SyntaxKind.MinusToken &&
+      ts.isNumericLiteral(value.operand))
+  );
+}
+
+/**
  * Whether an assertion reads a variable that a closure handed to project code writes: the closure (or a local
  * function, constant or array/object holding it, up to two names away) appears in the arguments of a project call
  * of the test, and assigns the variable, updates it (`n++`), writes a member of it (`state.called = true`) or calls a
@@ -11903,14 +11998,15 @@ function assertionReadsProjectSideEffect(
   /** Where the assertions that read each variable start. */
   const readAt = new Map<ts.Symbol, number[]>();
 
-  // Only what an assertion evaluates: `expect(() => hit)` never reads `hit`.
+  // Only what an assertion evaluates: `expect(() => hit)` never reads `hit`. Nor what the test itself has just set to
+  // a primitive (`hit = false; expect(hit).toBe(false)`; see `overwrittenBefore`).
   for (const assertion of assertions)
     for (const value of comparedValues(assertion))
       for (const node of [value, ...descendants(value)])
         if (ts.isIdentifier(node) && runsWithin(node, value, assertion)) {
           const symbol = checker.getSymbolAtLocation(node);
 
-          if (symbol) {
+          if (symbol && !overwrittenBefore(assertion, node, symbol, body, checker)) {
             read.add(symbol);
             readAt.set(symbol, [...(readAt.get(symbol) ?? []), assertion.getStart()]);
           }
@@ -14757,7 +14853,11 @@ function primitiveUse(node: ts.Node): boolean {
   if (ts.isPrefixUnaryExpression(parent) || ts.isTypeOfExpression(parent) || ts.isVoidExpression(parent))
     return true;
 
-  if (ts.isTemplateSpan(parent) || ts.isExpressionStatement(parent)) return true;
+  // A substitution of a template is turned into a string, but one of a tagged template is handed to the tag as it is
+  // (`` fill`${holder}` ``).
+  if (ts.isTemplateSpan(parent)) return !ts.isTaggedTemplateExpression(parent.parent.parent);
+
+  if (ts.isExpressionStatement(parent)) return true;
 
   if (
     (ts.isIfStatement(parent) || ts.isWhileStatement(parent) || ts.isDoStatement(parent)) &&
@@ -14903,7 +15003,9 @@ function contextReach(source: ts.SourceFile, checker: ts.TypeChecker): ContextRe
       contextual: new Set(),
     };
 
-  if (computingReach.has(source))
+  if (computingReach.has(source)) {
+    provisionalAnswers++;
+
     return {
       real: new Set(),
       fake: new Set(),
@@ -14911,6 +15013,7 @@ function contextReach(source: ts.SourceFile, checker: ts.TypeChecker): ContextRe
       unknownContext: new Set(),
       contextual: new Set(),
     };
+  }
   computingReach.add(source);
 
   try {
@@ -17651,7 +17754,11 @@ const decidingCreateRequire = new Set<ts.Node>();
 function nodeCreateRequire(expression: ts.Expression): boolean {
   const value = skipParens(expression);
 
-  if (decidingCreateRequire.has(value)) return false;
+  if (decidingCreateRequire.has(value)) {
+    provisionalAnswers++;
+
+    return false;
+  }
   decidingCreateRequire.add(value);
 
   try {
