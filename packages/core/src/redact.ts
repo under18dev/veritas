@@ -75,6 +75,66 @@ export function redact(text: string, env: NodeJS.ProcessEnv = process.env): stri
   return redactWith(text, secretValues(env));
 }
 
+/** The start of a PEM private key block, and its end, as the private key pattern above matches them. */
+const KEY_BEGIN = /-----BEGIN [A-Z ]*PRIVATE KEY-----/;
+const KEY_END = /-----END [A-Z ]*PRIVATE KEY-----/;
+
+/**
+ * Text that was cut short at its end (output kept only up to a limit), made safe to redact: the patterns above match
+ * whole secrets only, so a secret cut in the middle would survive in part. The word at the cut is dropped (a token or
+ * a value may run on past it), so is the end of any secret environment value it ends with (a value may hold spaces),
+ * and a private key block whose end was cut off is replaced from its start. Over-redacts rather than lets a part
+ * through; the result is still to be redacted as a whole.
+ */
+export function redactCutEnd(text: string, env: NodeJS.ProcessEnv = process.env): string {
+  let out = text.replace(/\S+$/, '');
+
+  for (const value of secretValues(env))
+    for (let length = Math.min(value.length - 1, out.length); length > 0; length--)
+      if (out.endsWith(value.slice(0, length))) {
+        out = out.slice(0, out.length - length);
+        break;
+      }
+  const begin = [...out.matchAll(new RegExp(KEY_BEGIN.source, 'g'))].at(-1);
+
+  if (begin?.index !== undefined && !KEY_END.test(out.slice(begin.index)))
+    out = `${out.slice(0, begin.index)}${REDACTED}`;
+
+  return out;
+}
+
+/**
+ * Words a tail cut after or inside a key may start with up to and with its value, in the patterns above: the rest of
+ * a key cut mid-word, the separator (which may stand apart from the key), the scheme and the value itself
+ * (`Author` | `ization : Bearer abcd…`, `Authorization` | `: Bearer abcd…`, `password` | `: hunter22`,
+ * `Bearer` | ` abcd…`).
+ */
+const KEYED_VALUE_WORDS = 4;
+
+/**
+ * Text that was cut short at its start (the last part of output kept), made safe to redact as `redactCutEnd` does at
+ * the other end. A pattern that needs its key (`password: …`, `Authorization: Bearer …`) does not match a value whose
+ * key was cut off, so the first words are dropped, as many as may follow a key up to its value, whether or not the
+ * cut fell between words; so is the start of any secret environment value it then starts with. The body of a private
+ * key block whose start was cut off is replaced through its end.
+ */
+export function redactCutStart(text: string, env: NodeJS.ProcessEnv = process.env): string {
+  const end = KEY_END.exec(text);
+  let out =
+    end !== null && !KEY_BEGIN.test(text.slice(0, end.index))
+      ? `${REDACTED}${text.slice(end.index + end[0].length)}`
+      : text.replace(new RegExp(`^\\s*\\S+(?:\\s+\\S+){0,${KEYED_VALUE_WORDS - 1}}`), '');
+
+  for (const value of secretValues(env))
+    for (let length = Math.min(value.length - 1, out.length); length > 0; length--)
+      if (out.startsWith(value.slice(-length))) {
+        out = out.slice(length);
+        break;
+      }
+
+  return out;
+}
+
 /**
  * `redact` with the secret environment values collected once, for code that redacts many strings in one go
  * (reading environment variables on every call is the slow part).

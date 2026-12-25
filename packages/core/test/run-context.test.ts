@@ -8,8 +8,11 @@ import {
   logEvent,
   nodeMemoryFlags,
   outOfMemory,
+  redactCutEnd,
+  redactCutStart,
   runCommand,
   runProjectTests,
+  STDERR_TAIL_CHARS,
   traceCollector,
   withRunContext,
 } from '../src/index.js';
@@ -276,5 +279,123 @@ describe('stderr past maxOutputBytes', () => {
       timeoutMs: 20_000,
     });
     expect(r.stderrTail).toBeUndefined();
+  });
+});
+
+describe('output past maxOutputBytes', () => {
+  const run = (script: string) =>
+    runCommand(process.execPath, ['-e', script], { cwd: tmp(), timeoutMs: 20_000, maxOutputBytes: 1000 });
+
+  it('keeps no more than the limit of a chunk that crosses it', async () => {
+    const r = await run("process.stdout.write('a '.repeat(2500))");
+
+    expect(r.stdout).toBe('a '.repeat(500));
+  });
+
+  it('counts the limit in UTF-8 bytes and cuts between characters', async () => {
+    const r = await run("process.stdout.write('ab' + 'あ '.repeat(500))");
+
+    expect(Buffer.byteLength(r.stdout)).toBeLessThanOrEqual(1000);
+    expect(r.stdout).toBe(`ab${'あ '.repeat(249)}`);
+  });
+
+  it('keeps the part of stderr past the limit in stderrTail', async () => {
+    const r = await run("process.stderr.write('x '.repeat(750) + 'END')");
+
+    expect(r.stderr).toBe('x '.repeat(500));
+    // The word at the cut is dropped from the head, and the first four words from the tail.
+    expect(r.stderrTail).toBe(` ${'x '.repeat(246)}END`);
+  });
+
+  it('leaves no part of a token cut at the limit', async () => {
+    const token = `ghp_${'B'.repeat(36)}`;
+    const r = await run(
+      `process.stdout.write('a'.repeat(990) + ' ${token}'); process.stderr.write('a'.repeat(995) + ' ${token} end')`,
+    );
+
+    for (const text of [r.stdout, r.stderr, r.stderrTail ?? ''])
+      for (const part of ['ghp', 'BBBB']) expect(text).not.toContain(part);
+    expect(r.stderrTail).toBe('');
+  });
+
+  it('leaves no part of a private key block cut at the limit', async () => {
+    const block =
+      '-----BEGIN RSA PRIVATE KEY-----\\n' + 'M'.repeat(2000) + '\\n-----END RSA PRIVATE KEY-----\\n';
+    const r = await run(
+      `process.stdout.write('x '.repeat(10) + '${block}'); process.stderr.write('x '.repeat(10) + '${block}after')`,
+    );
+
+    for (const text of [r.stdout, r.stderr, r.stderrTail ?? '']) expect(text).not.toContain('MMMM');
+    expect(r.stdout).toContain('[REDACTED]');
+    expect(r.stderrTail).toBe('[REDACTED]\nafter');
+  });
+
+  it('keeps the head the start of the output once a character did not fit', async () => {
+    const r = await run(
+      "const out = process.stdout, err = process.stderr, head = 'a'.repeat(997) + ' b';" +
+        'out.write(head); err.write(head);' +
+        "setTimeout(() => { out.write('あ'); err.write('あ x y z'); setTimeout(() => { out.write('Z'); err.write(' Z'); }, 50); }, 50);",
+    );
+
+    expect(r.stdout).toBe(`${'a'.repeat(997)} `);
+    expect(r.stderr).toBe(`${'a'.repeat(997)} `);
+    expect(r.stderrTail).toBe(' Z');
+  });
+
+  it('drops the part of a secret environment value at either cut, spaces and all', () => {
+    const env = { API_TOKEN: 'hunter2 secret value is very long here' };
+
+    expect(redactCutEnd('before hunter2 secret valu', env)).toBe('before ');
+    expect(redactCutStart('cret value is very long here after', env)).toBe(' after');
+    expect(redactCutStart('alue is very long here and more words', env)).toBe(' and more words');
+  });
+
+  it('leaves no value at the tail whose key the cut left in the head', async () => {
+    // Shorter than a bare `Bearer` value is taken for a token, so only its `Authorization` key makes it one.
+    const token = 'abcd1234ef';
+    // Each case puts its head at exactly the 1000 bytes kept, the rest past the cut.
+    const cases: [string, string][] = [
+      ['password:', ' hunter22 x y z'],
+      ['password', ': hunter22 x y z'],
+      ['Authorization: Bearer', ` ${token} x y z`],
+      ['Authorization', `: Bearer ${token} x y z`],
+      // Cut inside the key, with the separator apart from it.
+      ['Author', `ization : Bearer ${token} x y z`],
+    ];
+
+    for (const [head, rest] of cases) {
+      const before = `${'a'.repeat(999 - head.length)} ${head}`;
+      const r = await run(`process.stderr.write(${JSON.stringify(before + rest)})`);
+
+      expect.soft(r.stderr, head).toBe(before.replace(/\S+$/, ''));
+
+      for (const secret of ['hunter22', token]) expect.soft(r.stderrTail ?? '', head).not.toContain(secret);
+    }
+  });
+
+  it('leaves no value at the start of the kept tail whose key is cut off before it', async () => {
+    // The tail keeps the last STDERR_TAIL_CHARS characters, which start right after `password:`.
+    const r = await run(
+      `process.stderr.write('a '.repeat(500)); process.stderr.write('password:' + ' hunter22 ' + 'z'.repeat(${STDERR_TAIL_CHARS} - 10))`,
+    );
+
+    expect(r.stderrTail).not.toContain('hunter22');
+  });
+
+  it('redacts a whole secret in the tail before dropping the words at its cut', async () => {
+    const body = `${'M'.repeat(64)}\n`.repeat(5);
+    const cases = [
+      // Four words before the key, as many as the cut drops.
+      ['x y z password: hunter22 trailing output', 'hunter22'],
+      ['x y z Authorization: Bearer abcd1234ef trailing', 'abcd1234ef'],
+      [`-----BEGIN RSA PRIVATE KEY-----\n${body}-----END RSA PRIVATE KEY-----\nafter`, 'MMMM'],
+    ];
+
+    for (const [rest, secret] of cases) {
+      const r = await run(`process.stderr.write('a '.repeat(500) + ${JSON.stringify(rest)})`);
+
+      expect.soft(r.stderr, rest).toBe('a '.repeat(500));
+      expect.soft(r.stderrTail ?? '', rest).not.toContain(secret);
+    }
   });
 });

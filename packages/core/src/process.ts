@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
-import { createRedactor, REDACTED, redact, redactArgs } from './redact.js';
+import { createRedactor, REDACTED, redact, redactArgs, redactCutEnd, redactCutStart } from './redact.js';
 import { logEvent, nodeMemoryFlags, outOfMemory, relativeToRoot } from './run-context.js';
 
 export interface CommandResult {
@@ -180,6 +180,11 @@ export function runCommand(
   return new Promise((resolve) => {
     let stdout = '';
     let stderr = '';
+    // UTF-8 bytes kept of each stream, against `max` (a string's length counts UTF-16 units, not bytes).
+    const kept = { stdout: 0, stderr: 0 };
+    // Whether a stream has had output left out of its head: from then on the head takes nothing more, so it stays the
+    // start of the output even when a few bytes are left that a later, smaller chunk would fit in.
+    const cut = { stdout: false, stderr: false };
     let stderrTail: string | null = null;
     let timedOut = false;
     let settled = false;
@@ -287,11 +292,20 @@ export function runCommand(
     const onData = (stream: OutputStream, text: string) => {
       if (!text) return;
       options.onOutput?.(stream, text);
+      // Only what fits in the `max` bytes left is kept, cut between characters; the chunk that crosses the limit is
+      // not kept whole.
+      const head = cut[stream] ? '' : fittingBytes(text, max - kept[stream]);
+      kept[stream] += Buffer.byteLength(head);
 
-      if (stream === 'stdout') {
-        if (stdout.length < max) stdout += text;
-      } else if (stderr.length < max) stderr += text;
-      else stderrTail = `${stderrTail ?? ''}${text}`.slice(-STDERR_TAIL_CHARS);
+      if (head.length < text.length) cut[stream] = true;
+
+      if (stream === 'stdout') stdout += head;
+      else {
+        stderr += head;
+        const rest = text.slice(head.length);
+
+        if (rest) stderrTail = `${stderrTail ?? ''}${rest}`.slice(-STDERR_TAIL_CHARS);
+      }
       logLines(stream, text);
     };
     const finish = (result: Partial<CommandResult>) => {
@@ -332,9 +346,12 @@ export function runCommand(
         args,
         exitCode: null,
         signal: null,
-        stdout: redact(stdout),
-        stderr: redact(stderr),
-        ...(stderrTail === null ? {} : { stderrTail: redact(stderrTail) }),
+        // Where output was cut, a secret running across the cut is dropped in part, which `redact` (matching whole
+        // secrets only) would leave (see `redactCutEnd`). Whole secrets are redacted first, while the words around
+        // them that some patterns need (`password:` before a value, a key block's BEGIN) are still there to drop.
+        stdout: cut.stdout ? redactAtCut(stdout, redactCutEnd) : redact(stdout),
+        stderr: cut.stderr ? redactAtCut(stderr, redactCutEnd) : redact(stderr),
+        ...(stderrTail === null ? {} : { stderrTail: redactAtCut(stderrTail, redactCutStart) }),
         durationMs: Date.now() - started,
         timedOut,
         ...result,
@@ -355,6 +372,21 @@ export function runCommand(
     child.on('error', (error) => finish({ spawnError: error.message }));
     child.on('close', (exitCode, signal) => finish({ exitCode, signal }));
   });
+}
+
+/** Output cut at one edge, redacted: whole secrets first, then what is left of one at the cut, then all again. */
+function redactAtCut(text: string, atCut: (text: string) => string): string {
+  return redact(atCut(redact(text)));
+}
+
+/** The longest start of `text` whose UTF-8 encoding takes at most `bytes` bytes, never ending in part of a character. */
+function fittingBytes(text: string, bytes: number): string {
+  if (bytes <= 0) return '';
+
+  if (Buffer.byteLength(text) <= bytes) return text;
+
+  // The decoder holds back the bytes of a character cut at the end, so only whole characters come out.
+  return new StringDecoder('utf8').write(Buffer.from(text).subarray(0, bytes));
 }
 
 /** Children in their own process group do not get the terminal's signals; end them when Veritas exits. */
