@@ -12523,6 +12523,20 @@ function projectValueCalledThroughParameter(node: Invocation, body: ts.Node, ctx
 
   if (fromArguments) return true;
 
+  // A default inside a destructured parameter (`function check({ o = svc } = {})`, `([a = svc])`) is the value
+  // whenever what is destructured lacks it, which is not known from the call: one that may be project code, or whose
+  // evaluation may run some, may be what the helper uses.
+  const patternDefault = (initializer: ts.Expression) =>
+    !inertEvaluation(initializer, ctx) ||
+    (!builtinValue(initializer, checker) && mayBeProjectValue(initializer, ctx, new Set()));
+
+  if (
+    fn.parameters.some(
+      (parameter) => !ts.isIdentifier(parameter.name) && patternDefaults(parameter.name).some(patternDefault),
+    )
+  )
+    return true;
+
   // A default (`function check(o = svc)`) is the value when the argument is missing or may be `undefined`
   // (`check()`, `check(absent)`): judged as an argument would be.
   return fn.parameters.some((parameter, index) => {
@@ -12538,6 +12552,16 @@ function projectValueCalledThroughParameter(node: Invocation, body: ts.Node, ctx
     if (builtinValue(value, checker) || !mayBeProjectValue(value, ctx, new Set())) return false;
 
     return readsArguments || mayRun(parameter, checker.getTypeAtLocation(value), false);
+  });
+}
+
+/** The defaults written inside a binding pattern, at any depth (`{ o = svc, inner: [a = 1] }`). */
+function patternDefaults(pattern: ts.BindingPattern): ts.Expression[] {
+  return pattern.elements.flatMap((element) => {
+    if (ts.isOmittedExpression(element)) return [];
+    const nested = ts.isIdentifier(element.name) ? [] : patternDefaults(element.name);
+
+    return element.initializer ? [element.initializer, ...nested] : nested;
   });
 }
 
@@ -14040,7 +14064,6 @@ function unrelatedFirstParameter(fn: ts.SignatureDeclaration, checker: ts.TypeCh
   });
 }
 
-/** Whether a function's body reads `arguments` (also in an arrow function inside it, which shares it). */
 /**
  * Whether a node reads a function's `arguments`: the name used as a value, not a property name, a key
  * (`{ arguments: [] }`, `const { arguments: args } = …`), a member name or a type.
@@ -14064,6 +14087,7 @@ function argumentsReference(node: ts.Node): boolean {
   );
 }
 
+/** Whether a function's body reads `arguments` (also in an arrow function inside it, which shares it). */
 function readsArguments(fn: ts.Node): boolean {
   const body = (fn as ts.FunctionLikeDeclaration).body;
   let found = false;
@@ -16263,6 +16287,25 @@ function isExpectCall(node: ts.CallExpression): boolean {
 }
 
 /**
+ * Whether a name is one of the runner's assertions by name: its own text for a global, or the name it is imported
+ * under from its module (`import { expect as runnerExpect }` is `expect`).
+ */
+function assertionName(identifier: ts.Identifier): boolean {
+  const declaration = runnerChecker?.getSymbolAtLocation(identifier)?.declarations?.[0];
+  const name =
+    declaration && ts.isImportSpecifier(declaration)
+      ? (declaration.propertyName ?? declaration.name).text
+      : identifier.text;
+
+  return (
+    runner.expect.has(name) ||
+    runner.typeLevel.has(name) ||
+    runner.assertObjects.has(name) ||
+    name === 'assert'
+  );
+}
+
+/**
  * What a name an assertion is called through stands for. `runner`: a global (declared ambiently, or not at all), an
  * import of a package (`import { expect } from 'vitest'`), or a local module's re-export of one (`export { expect }
  * from 'vitest'`, `export * from 'vitest'`, `import { expect } from 'vitest'; export { expect }`). `local`: something
@@ -16308,7 +16351,9 @@ function assertionBinding(identifier: ts.Identifier, depth = 0): 'runner' | 'loc
 
         if (target === 'local') return 'local';
 
-        if (target === 'unknown') unknown = true;
+        // A global or an import the runner's only by its own name (`const expect = runnerExpect`): an alias of any
+        // other global or package function (`const assert = setTimeout`, `const expect = spy`) is not known to assert.
+        if (target === 'unknown' || !assertionName(aliased)) unknown = true;
         continue;
       }
 

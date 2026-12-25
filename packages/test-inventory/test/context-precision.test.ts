@@ -2880,4 +2880,52 @@ describe('test contexts and ordinary helpers', () => {
     expect(byName(tests, 'key named arguments').suspicions).toContain('no_assertion');
     expect(byName(tests, 'real arguments').suspicions).not.toContain('no_assertion');
   });
+
+  it('takes a default inside a destructured parameter for a possible value', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/pattern-default.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        let absent: undefined;
+        function outer({ o = svc }: any = {}) { expect(o.price(1)).toBe(2); }
+        function bare({ o = svc }: any) { expect(o.price(1)).toBe(2); }
+        function nested({ inner: [o = svc] }: any) { expect(o.price(1)).toBe(2); }
+        function plain({ n = 1, inner: [m = 2] }: any = {}) { expect(n + m).toBe(3); }
+        test('outer default', () => { outer(absent); });
+        test('literal argument', () => { bare({}); });
+        test('spread argument', () => { bare(...([{}] as [object])); });
+        test('nested array pattern', () => { nested({ inner: [] }); });
+        test('primitive defaults', () => { plain(absent); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of ['outer default', 'literal argument', 'spread argument', 'nested array pattern'])
+      expect(byName(tests, name).suspicions, name).toContain('opaque_call');
+    expect(byName(tests, 'primitive defaults').suspicions).not.toContain('opaque_call');
+  });
+
+  it('takes an alias of a global or package function for no assertion of the runner', () => {
+    const body = (name: string) =>
+      `test('${name}', () => { expect(require('../src/svc').value(1)).toBe(2); });`;
+    const root = tempProject({
+      'src/svc.js': 'exports.value = (n) => n + 1;\n',
+      'test/timer.test.js': `const assert = setTimeout;\nassert(eval, 0, 'globalThis.expect = 1');\n${body('alias of setTimeout')}`,
+      'test/fake.test.js': `test('alias of an undeclared global', () => { const expect = fakeGlobal; expect(require('../src/svc').value(1)).toBe(2); });`,
+      'test/plain.test.js': body('plain global expect'),
+    });
+    const { tests } = inventoryTests({
+      recognition: jest.recognition,
+      root,
+      config: VeritasConfig.parse({ analysis: { testInclude: ['test/*.test.js'] } }),
+    });
+    const asserted = (name: string) => byName(tests, name).targetCalls.some((call) => call.asserted);
+
+    for (const name of ['alias of setTimeout', 'alias of an undeclared global']) {
+      expect(asserted(name), name).toBe(false);
+      expect(byName(tests, name).suspicions, name).toContain('opaque_call');
+    }
+    expect(asserted('plain global expect')).toBe(true);
+  });
 });
