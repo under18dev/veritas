@@ -3830,4 +3830,68 @@ describe('test contexts and ordinary helpers', () => {
       expect.soft(byName(tests, name).suspicions, name).toContain('opaque_call');
     expect.soft(byName(tests, 'after a skip').suspicions).not.toContain('opaque_call');
   });
+
+  it('judges a chain of const aliases of an assertion where it ends', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/chain.test.ts': `
+        import { expect as runnerExpect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        const alias = runnerExpect;
+        const expect = alias;
+        test('two aliases', () => { expect(svc.price(1)).toBe(2); });
+      `,
+      'test/renamed.test.ts': `
+        import { expect as runnerExpect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        const alias = runnerExpect;
+        const check = alias;
+        test('two aliases under another name', () => { check(svc.price(1)).toBe(2); });
+      `,
+      'test/timer.test.ts': `
+        import { test } from 'vitest';
+        import { svc } from '../src/svc';
+        const alias: any = setTimeout;
+        const expect = alias;
+        test('chain ending at setTimeout', () => { expect(svc.price(1)).toBe(2); });
+      `,
+      'test/written.test.ts': `
+        import { expect as runnerExpect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        let alias: any = runnerExpect;
+        alias = () => ({ toBe() {} });
+        const expect = alias;
+        test('chain through a written alias', () => { expect(svc.price(1)).toBe(2); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+    const asserted = (name: string) => byName(tests, name).targetCalls.some((call) => call.asserted);
+
+    for (const name of ['two aliases', 'two aliases under another name'])
+      expect.soft(asserted(name), name).toBe(true);
+    for (const name of ['chain ending at setTimeout', 'chain through a written alias'])
+      expect.soft(asserted(name), name).toBe(false);
+  });
+
+  it('takes no function written in a parameter default as run unless it is called there', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/default-function.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        function made(cb = () => svc.price(1)) { expect(typeof cb).toBe('function'); }
+        function invoked(n = (() => svc.price(1))()) { expect(n).toBe(2); }
+        function called(cb = () => svc.price(1)) { expect(cb()).toBe(2); }
+        test('function only made', () => { made(); });
+        test('function called in the default', () => { invoked(); });
+        test('function called by the helper', () => { called(); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    expect.soft(byName(tests, 'function only made').suspicions).not.toContain('opaque_call');
+    expect.soft(byName(tests, 'function only made').suspicions).toContain('target_not_called');
+    for (const name of ['function called in the default', 'function called by the helper'])
+      expect.soft(byName(tests, name).suspicions, name).toContain('opaque_call');
+  });
 });

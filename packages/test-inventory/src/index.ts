@@ -12536,7 +12536,29 @@ function defaultMayRunProject(initializer: ts.Expression, ctx: Ctx): boolean {
   const project = (value: ts.Expression) =>
     !primitiveType(checker.getTypeAtLocation(value)) && mayBeProjectValue(value, ctx, new Set());
 
+  // A function written in it is only made, not run (`cb = () => svc.price(1)`), unless it is called right there
+  // (`(() => svc.price(1))()`); whether the helper calls it is judged with its body.
+  const deferred = (node: ts.Node) => {
+    for (
+      let child: ts.Node = node, current = node.parent;
+      current !== initializer.parent;
+      child = current, current = current.parent
+    ) {
+      // A computed name (`[svc.key]() {}` in a class or object literal) is evaluated where it is written.
+      if (!isFunctionBody(current) || (current as ts.SignatureDeclaration).name === child) continue;
+      let callee: ts.Node = current;
+
+      while (ts.isParenthesizedExpression(callee.parent)) callee = callee.parent;
+
+      if (!(ts.isCallExpression(callee.parent) && callee.parent.expression === callee)) return true;
+    }
+
+    return false;
+  };
+
   return [initializer, ...descendants(initializer)].some((node) => {
+    if (deferred(node)) return false;
+
     if (ts.isTaggedTemplateExpression(node)) return true;
 
     if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node))
@@ -12565,6 +12587,19 @@ function defaultMayRunProject(initializer: ts.Expression, ctx: Ctx): boolean {
       )
     );
   });
+}
+
+/** Whether a node is a function whose body runs only when it is called: an arrow, a function, a method or an accessor. */
+function isFunctionBody(node: ts.Node): boolean {
+  return (
+    ts.isArrowFunction(node) ||
+    ts.isFunctionExpression(node) ||
+    ts.isFunctionDeclaration(node) ||
+    ts.isMethodDeclaration(node) ||
+    ts.isGetAccessorDeclaration(node) ||
+    ts.isSetAccessorDeclaration(node) ||
+    ts.isConstructorDeclaration(node)
+  );
 }
 
 /** Operators that run no code of their operands: identity comparisons, short-circuits and the comma. */
@@ -16856,7 +16891,8 @@ function boundAs(identifier: ts.Identifier): string | undefined {
   if (ts.isVariableDeclaration(declaration) && declaration.initializer) {
     const value = skipValueWrappers(declaration.initializer);
 
-    if (ts.isIdentifier(value)) return value.text;
+    // `const check = expect`, also through more `const` aliases (`const alias = runnerExpect; const check = alias`).
+    if (ts.isIdentifier(value)) return aliasEndName(value) ?? value.text;
 
     // `const check = runner.expect`, `runner['expect']`: the member read (whose holder `assertionBinding` judges).
     if (ts.isPropertyAccessExpression(value)) return value.name.text;
@@ -16962,21 +16998,40 @@ function namespaceMember(declaration: ts.Declaration, depth = 0): 'runner' | 'un
 }
 
 /**
- * Whether a name is one of the runner's assertions by name: its own text for a global, or the name it is imported
- * under from its module (`import { expect as runnerExpect }` is `expect`).
+ * The name the end of a chain of fixed `const` aliases stands for: the name imported for an import
+ * (`import { expect as runnerExpect }` is `expect`), its own text for a global (declared ambiently, or not at all), and
+ * what `boundAs` reads for a destructured or member read. Undefined for any other local, or a chain too long to follow.
  */
-function assertionName(identifier: ts.Identifier): boolean {
+function aliasEndName(identifier: ts.Identifier, depth = 0): string | undefined {
   const declaration = runnerChecker?.getSymbolAtLocation(identifier)?.declarations?.[0];
-  const name =
-    declaration && ts.isImportSpecifier(declaration)
-      ? (declaration.propertyName ?? declaration.name).text
-      : identifier.text;
 
+  if (declaration === undefined || ambientDeclaration(declaration)) return identifier.text;
+
+  if (ts.isImportSpecifier(declaration)) return (declaration.propertyName ?? declaration.name).text;
+
+  if (
+    ts.isVariableDeclaration(declaration) &&
+    declaration.initializer &&
+    ts.isIdentifier(declaration.name) &&
+    runnerChecker !== undefined &&
+    bindingFixed(declaration.name, runnerChecker)
+  ) {
+    const value = skipValueWrappers(declaration.initializer);
+
+    if (ts.isIdentifier(value)) return depth < ALIAS_DEPTH ? aliasEndName(value, depth + 1) : undefined;
+  }
+
+  return boundAs(identifier);
+}
+
+/** Whether a name (as `aliasEndName` gives it) is one of the runner's assertion names. */
+function assertionNamed(name: string | undefined): boolean {
   return (
-    runner.expect.has(name) ||
-    runner.typeLevel.has(name) ||
-    runner.assertObjects.has(name) ||
-    name === 'assert'
+    name !== undefined &&
+    (runner.expect.has(name) ||
+      runner.typeLevel.has(name) ||
+      runner.assertObjects.has(name) ||
+      name === 'assert')
   );
 }
 
@@ -17031,7 +17086,8 @@ function assertionBinding(identifier: ts.Identifier, depth = 0): 'runner' | 'loc
         // The name it aliases written anywhere (`expect = fake`, `globalThis.expect = fake`): not known either.
         if (
           target === 'unknown' ||
-          !assertionName(aliased) ||
+          // Judged where the chain of aliases ends (`const alias = runnerExpect; const expect = alias`).
+          !assertionNamed(aliasEndName(aliased)) ||
           nameRebound(aliased) ||
           globalMaybeRebound(aliased)
         )
