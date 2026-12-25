@@ -2763,4 +2763,52 @@ describe('test contexts and ordinary helpers', () => {
       expect(byName(tests, name).suspicions, name).toContain('opaque_call');
     expect(byName(tests, 'primitive row').suspicions).not.toContain('opaque_call');
   });
+
+  it('follows writes to a function or class declaration', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/declarations.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        function fd() {}
+        (fd as any).svc = svc;
+        class K {}
+        (K as any).svc = svc;
+        class S { static svc: any; }
+        S.svc = svc;
+        function plain() {}
+        (plain as any).n = 1;
+        function check(o) { expect(o.svc.price(1)).toBe(2); }
+        test('function declaration', () => { check(fd); });
+        test('class expando', () => { check(K); });
+        test('class static', () => { check(S); });
+        test('plain function declaration', () => { check(plain); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of ['function declaration', 'class expando', 'class static'])
+      expect(byName(tests, name).suspicions, name).toContain('opaque_call');
+    expect(byName(tests, 'plain function declaration').suspicions).not.toContain('opaque_call');
+  });
+
+  it('takes a default for the value where a spread leaves its position empty', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/spread-default.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        const none: number[] = [];
+        function check(a: number, o: any = svc) { expect(o.price(1)).toBe(2); }
+        test('empty spread first', () => { check(...([] as []), 0); });
+        test('unknown spread first', () => { check(...(none as [number]), 0 as any); });
+        test('both given', () => { check(0, { price: (n: number) => n + 1 }); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of ['empty spread first', 'unknown spread first'])
+      expect(byName(tests, name).suspicions, name).toContain('opaque_call');
+    expect(byName(tests, 'both given').suspicions).not.toContain('opaque_call');
+  });
 });

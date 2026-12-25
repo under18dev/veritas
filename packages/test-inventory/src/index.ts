@@ -12471,12 +12471,26 @@ function projectValueCalledThroughParameter(node: Invocation, body: ts.Node, ctx
   let position = 0;
   let exact = true;
 
+  // The value each runtime position gets, as far as known (`null`: something not known).
+  const landed: (ts.Expression | null)[] = [];
   const fromArguments = node.arguments.some((argument) => {
     const spread = ts.isSpreadElement(argument);
     const value = spread ? argument.expression : argument;
     const length = spread ? knownLength(value, checker) : 1;
     const from = position;
     const to = exact && length !== undefined ? position + length : undefined;
+
+    // What lands at each position: the argument, an element of a spread, or not known.
+    if (exact && !spread) landed[position] = value;
+    else if (exact && length !== undefined) {
+      const list = constArrayLiteral(value);
+
+      for (let offset = 0; offset < length; offset++) {
+        const element = ts.isArrayLiteralExpression(list) ? list.elements[offset] : undefined;
+        landed[position + offset] =
+          element && !ts.isSpreadElement(element) && !ts.isOmittedExpression(element) ? element : null;
+      }
+    }
 
     if (length === undefined) exact = false;
     else position += length;
@@ -12513,9 +12527,10 @@ function projectValueCalledThroughParameter(node: Invocation, body: ts.Node, ctx
   // (`check()`, `check(absent)`): judged as an argument would be.
   return fn.parameters.some((parameter, index) => {
     if (parameter.initializer === undefined || parameter.dotDotDotToken) return false;
-    const argument = exact ? node.arguments[index] : undefined;
+    // After a spread of unknown length, any parameter may be missing; before it, what lands there decides.
+    const argument = index < position || exact ? landed[index] : null;
 
-    if (argument !== undefined && !mayBeUndefined(argument, checker)) return false;
+    if (argument !== undefined && argument !== null && !mayBeUndefined(argument, checker)) return false;
     const value = parameter.initializer;
 
     if (!inertEvaluation(value, ctx)) return true;
@@ -13378,7 +13393,9 @@ function identifierMayBeProject(identifier: ts.Identifier, ctx: Ctx, seen: Set<t
     if (
       !ts.isVariableDeclaration(declaration) &&
       !ts.isParameter(declaration) &&
-      !ts.isBindingElement(declaration)
+      !ts.isBindingElement(declaration) &&
+      !ts.isFunctionDeclaration(declaration) &&
+      !ts.isClassDeclaration(declaration)
     )
       return false;
     // A primitive holds nothing. Neither does a row of a table of primitives (`test.each(['a'])('%s', (s) => …)`); a rest
