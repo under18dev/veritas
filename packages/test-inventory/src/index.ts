@@ -16861,7 +16861,8 @@ function namespaceMember(declaration: ts.Declaration, depth = 0): 'runner' | 'un
       key = read.name;
     } else if (ts.isElementAccessExpression(read)) {
       initializer = read.expression;
-      key = read.argumentExpression;
+      // Only a literal key names the member; a computed one (`runner[name]`) may be any, so it is not known.
+      key = ts.isStringLiteralLike(read.argumentExpression) ? read.argumentExpression : undefined;
     } else return undefined;
   } else return undefined;
   const source = skipValueWrappers(initializer);
@@ -16897,7 +16898,7 @@ function namespaceMember(declaration: ts.Declaration, depth = 0): 'runner' | 'un
   const kind = namespace(source, depth);
 
   if (kind === undefined) return undefined;
-  const member = ts.isIdentifier(key) || ts.isStringLiteralLike(key) ? key.text : undefined;
+  const member = key && (ts.isIdentifier(key) || ts.isStringLiteralLike(key)) ? key.text : undefined;
   const fixed = name !== undefined && ts.isIdentifier(name) && bindingFixed(name, runnerChecker);
 
   return kind === 'package' &&

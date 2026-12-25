@@ -3687,13 +3687,31 @@ describe('test contexts and ordinary helpers', () => {
         expect = () => ({ toBe() {} });
         runner.test('written alias', () => { expect(svc.price(1)).toBe(2); });
       `,
+      'test/computed.test.ts': `
+        import * as runner from 'vitest';
+        import { svc } from '../src/svc';
+        const assert = 'test';
+        const expect: any = runner[assert];
+        runner.test('computed key named like an assertion', () => { expect(svc.price(1)).toBe(2); });
+      `,
+      'test/literal.test.ts': `
+        import * as runner from 'vitest';
+        import { svc } from '../src/svc';
+        const expect = runner['expect'];
+        runner.test('literal key', () => { expect(svc.price(1)).toBe(2); });
+      `,
     });
     const { tests } = inventory(root, vitest.recognition);
     const asserted = (name: string) => byName(tests, name).targetCalls.some((call) => call.asserted);
 
-    for (const name of ['namespace member read', 'namespace element read'])
+    for (const name of ['namespace member read', 'namespace element read', 'literal key'])
       expect.soft(asserted(name), name).toBe(true);
-    for (const name of ['fake namespace read', 'member not an assertion', 'written alias'])
+    for (const name of [
+      'fake namespace read',
+      'member not an assertion',
+      'written alias',
+      'computed key named like an assertion',
+    ])
       expect.soft(asserted(name), name).toBe(false);
   });
 });
