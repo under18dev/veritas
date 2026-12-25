@@ -3592,4 +3592,62 @@ describe('test contexts and ordinary helpers', () => {
     ])
       expect.soft(byName(tests, name).suspicions, name).toContain('opaque_call');
   });
+
+  it('takes every parameter default as used where a helper is invoked by new, a tag or a JSX element', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/invoked.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        function Check(o = svc) { expect(o.price(1)).toBe(2); }
+        function Plain(n = 1) { expect(n).toBe(1); }
+        function tag(strings: TemplateStringsArray, o = svc) { expect(o.price(1)).toBe(2); }
+        function plainTag(strings: TemplateStringsArray, n = 1) { expect(n).toBe(1); }
+        test('new', () => { new Check(); });
+        test('plain new', () => { new Plain(); });
+        test('tagged template', () => { tag\`x\`; });
+        test('plain tagged template', () => { plainTag\`x\`; });
+      `,
+      'test/element.test.tsx': `
+        import { render } from '@testing-library/react';
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        function Price({ s = svc }: any) { expect(s.price(1)).toBe(2); return null; }
+        function Label({ n = 1 }: any) { expect(n).toBe(1); return null; }
+        test('jsx element', () => { render(<Price />); });
+        test('plain jsx element', () => { render(<Label />); });
+      `,
+    });
+    const { tests } = inventoryTests({
+      recognition: vitest.recognition,
+      root,
+      config: VeritasConfig.parse({ analysis: { testInclude: ['test/*.test.ts', 'test/*.test.tsx'] } }),
+    });
+
+    for (const name of ['new', 'tagged template', 'jsx element'])
+      expect.soft(byName(tests, name).suspicions, name).toContain('opaque_call');
+    for (const name of ['plain new', 'plain tagged template', 'plain jsx element'])
+      expect.soft(byName(tests, name).suspicions, name).not.toContain('opaque_call');
+  });
+
+  it('takes a pattern default as used when the last member that may give its key is not a plain property', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/members.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        function check({ o = svc }: any) { expect(o.price(1)).toBe(2); }
+        const k: string = 'o';
+        test('accessor after the key', () => { check({ o: 1, get o() { return undefined; } }); });
+        test('computed key after the key', () => { check({ o: 1, [k]: undefined }); });
+        test('method after the key', () => { check({ o: 1, o() {} }); });
+        test('plain property', () => { check({ o: 1 }); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of ['accessor after the key', 'computed key after the key', 'method after the key'])
+      expect.soft(byName(tests, name).suspicions, name).toContain('opaque_call');
+    expect.soft(byName(tests, 'plain property').suspicions).not.toContain('opaque_call');
+  });
 });

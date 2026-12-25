@@ -12562,17 +12562,23 @@ function patternDefaultUsed(
     const key = element.propertyName ?? element.name;
 
     if (!ts.isIdentifier(key) && !ts.isStringLiteral(key)) return true;
-    // A spread may put the key back as `undefined`; the last property of a key is the one that counts.
-    const properties = value.properties.filter(
-      (property) =>
-        ts.isSpreadAssignment(property) ||
-        ((ts.isPropertyAssignment(property) || ts.isShorthandPropertyAssignment(property)) &&
-          (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name)) &&
-          property.name.text === key.text),
-    );
-    const found = properties[properties.length - 1];
+    // The last member that may stand for the key is the one that counts: a spread or a computed key may be any key,
+    // and an accessor, a method or a shorthand is not a value shown here.
+    const members = value.properties.filter((member) => {
+      if (ts.isSpreadAssignment(member)) return true;
+      const name = member.name;
 
-    if (found === undefined || ts.isSpreadAssignment(found) || !ts.isPropertyAssignment(found)) return true;
+      return (
+        name === undefined ||
+        ts.isComputedPropertyName(name) ||
+        ((ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNumericLiteral(name)) &&
+          name.text === key.text)
+      );
+    });
+    const found = members[members.length - 1];
+
+    if (found === undefined || !ts.isPropertyAssignment(found) || ts.isComputedPropertyName(found.name))
+      return true;
     const given = found.initializer;
 
     return mayBeUndefined(given, checker);
@@ -12600,7 +12606,7 @@ function patternDefaultUsed(
 function projectValueCalledThroughParameter(node: Invocation, body: ts.Node, ctx: Ctx): boolean {
   const fn = body.parent;
 
-  if (!ts.isCallExpression(node) || !fn || !isFunctionLike(fn)) return false;
+  if (!fn || !isFunctionLike(fn)) return false;
   const { checker } = ctx;
   const nodes = descendants(fn);
   // Its own `arguments` (an arrow has none: one in it is an outer function's).
@@ -12640,11 +12646,13 @@ function projectValueCalledThroughParameter(node: Invocation, body: ts.Node, ctx
   // spreads) moves the later arguments by that length; one of unknown length may hold any number of values, so every
   // later argument may land at or after the position it would have without it.
   let position = 0;
-  let exact = true;
+  // Only the arguments of a call are mapped; what `new`, a tagged template or a JSX element hands each parameter is not
+  // known here, so every default of the helper may be used.
+  let exact = ts.isCallExpression(node);
 
   // The value each runtime position gets, as far as known (`null`: something not known).
   const landed: (ts.Expression | null)[] = [];
-  const fromArguments = node.arguments.some((argument) => {
+  const fromArguments = (ts.isCallExpression(node) ? node.arguments : []).some((argument) => {
     const spread = ts.isSpreadElement(argument);
     const value = spread ? argument.expression : argument;
     const length = spread ? knownLength(value, checker) : 1;
