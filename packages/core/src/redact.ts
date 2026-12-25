@@ -117,11 +117,11 @@ const KEYED_VALUE_WORDS = 4;
  * key was cut off, so the first words are dropped, as many as may follow a key up to its value, whether or not the
  * cut fell between words; so is the start of any secret environment value it then starts with. The body of a private
  * key block whose start was cut off is replaced through its end, or, when its end did not come either, as far as its
- * lines go (see `keyBodyLines`).
+ * lines go (see `keyBodyLength`).
  */
 export function redactCutStart(text: string, env: NodeJS.ProcessEnv = process.env): string {
   const end = KEY_END.exec(text);
-  const body = keyBodyLines(text);
+  const body = keyBodyLength(text);
   let out =
     end !== null && !KEY_BEGIN.test(text.slice(0, end.index))
       ? `${REDACTED}${text.slice(end.index + end[0].length)}`
@@ -139,24 +139,27 @@ export function redactCutStart(text: string, env: NodeJS.ProcessEnv = process.en
   return out;
 }
 
-/** A line of a PEM block between its BEGIN and END lines: base64, a header (`Proc-Type: 4,ENCRYPTED`) or blank. */
-const KEY_BODY_LINE = /^(?:[A-Za-z0-9+/=]*|[A-Za-z-]+: .*)\r?$/;
-/** A base64 line long enough to be part of a key body rather than a word. */
-const KEY_BASE64_LINE = /^[A-Za-z0-9+/=]{16,}\r?$/;
+/**
+ * A line of a PEM block between its BEGIN and END lines: base64, one of its headers (`Proc-Type: 4,ENCRYPTED`,
+ * `DEK-Info: …`) or blank, indented or not (a key in a YAML `key: |` block).
+ */
+const KEY_BODY_LINE = /^\s*(?:[A-Za-z0-9+/=]*|(?:Proc-Type|DEK-Info): .*)\r?$/;
+/** A base64 line long enough to be part of a key body rather than a word, indented or not. */
+const KEY_BASE64_LINE = /^\s*[A-Za-z0-9+/=]{16,}\r?$/;
 
 /**
- * How many characters at the start of text cut inside a private key block are the rest of its body: the line the cut
- * fell in, and the lines after it that a PEM block's body may hold, when the first of them, or any after it, is
- * base64 of a key's line length. 0 when the text does not start so; then it is redacted as any other cut text.
+ * The length, in characters, of the start of text cut inside a private key block that is the rest of its body: the
+ * line the cut fell in, and the lines after it that a PEM block's body may hold, when the first of them, or any after
+ * it, is base64 of a key's line length. 0 when the text does not start so; then it is redacted as any other cut text.
  */
-function keyBodyLines(text: string): number {
+function keyBodyLength(text: string): number {
   const lines = text.split('\n');
   let count = 1;
 
   while (count < lines.length && KEY_BODY_LINE.test(lines[count] as string)) count++;
   const run = lines.slice(0, count);
 
-  if (!run.some((line, index) => KEY_BASE64_LINE.test(index === 0 ? line.trim() : line))) return 0;
+  if (!run.some((line) => KEY_BASE64_LINE.test(line))) return 0;
 
   return run.join('\n').length;
 }

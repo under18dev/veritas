@@ -401,19 +401,29 @@ describe('output past maxOutputBytes', () => {
 
   it('redacts the rest of a private key body at the start of the tail when its end never came', async () => {
     const lines = `${'Q'.repeat(64)}\n`.repeat(6);
-    const cases: [string, string][] = [
+    const cases: [string, string, string][] = [
       // The head cut falls between the BEGIN line and the body.
-      ['', `${lines}`],
+      ['body', '', `${lines}`],
       // The head cut falls inside the BEGIN line, which the tail starts with the rest of.
-      ['-----BEGIN', ` RSA PRIVATE KEY-----\n${lines}`],
+      ['BEGIN line', '-----BEGIN', ` RSA PRIVATE KEY-----\n${lines}`],
+      // An indented body (a key in a YAML `key: |` block), cut inside a line.
+      ['indented body', '', `${'Q'.repeat(30)}\n${`    ${'Q'.repeat(64)}\n`.repeat(5)}`],
     ];
 
-    for (const [head, rest] of cases) {
+    for (const [label, head, rest] of cases) {
       const before = `${'a '.repeat(500 - Math.ceil(head.length / 2))}${head}`.slice(0, 1000);
       const r = await run(`process.stderr.write(${JSON.stringify(before + rest)})`);
 
-      expect.soft(r.stderrTail ?? '', head || 'body').not.toContain('QQQQ');
+      expect.soft(r.stderrTail ?? '', label).not.toContain('QQQQ');
     }
+  });
+
+  it('keeps an ordinary log line after a base64 line at the start of the tail', async () => {
+    const r = await run(
+      `process.stderr.write('a '.repeat(500) + ${JSON.stringify(`${'d0e1'.repeat(8)}\nError: something failed\n`)})`,
+    );
+
+    expect(r.stderrTail).toContain('Error: something failed');
   });
 
   it('keeps the later words of a tail that starts with ordinary words', async () => {
