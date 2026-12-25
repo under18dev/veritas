@@ -11,8 +11,8 @@ import {
   redactCutEnd,
   redactCutStart,
   runCommand,
-  STDERR_TAIL_CHARS,
   runProjectTests,
+  STDERR_TAIL_CHARS,
   traceCollector,
   withRunContext,
 } from '../src/index.js';
@@ -354,7 +354,7 @@ describe('output past maxOutputBytes', () => {
     // Shorter than a bare `Bearer` value is taken for a token, so only its `Authorization` key makes it one.
     const token = 'abcd1234ef';
     // Each case puts its head at exactly the 1000 bytes kept, the rest past the cut.
-    const cases = [
+    const cases: [string, string][] = [
       ['password:', ' hunter22 x y z'],
       ['password', ': hunter22 x y z'],
       ['Authorization: Bearer', ` ${token} x y z`],
