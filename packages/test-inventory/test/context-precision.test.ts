@@ -2801,7 +2801,7 @@ describe('test contexts and ordinary helpers', () => {
         const none: number[] = [];
         function check(a: number, o: any = svc) { expect(o.price(1)).toBe(2); }
         test('empty spread first', () => { check(...([] as []), 0); });
-        test('unknown spread first', () => { check(...(none as [number]), 0 as any); });
+        test('unknown spread first', () => { check(...(none as any[]), 0); });
         test('both given', () => { check(0, { price: (n: number) => n + 1 }); });
       `,
     });
@@ -2810,5 +2810,74 @@ describe('test contexts and ordinary helpers', () => {
     for (const name of ['empty spread first', 'unknown spread first'])
       expect(byName(tests, name).suspicions, name).toContain('opaque_call');
     expect(byName(tests, 'both given').suspicions).not.toContain('opaque_call');
+  });
+
+  it('follows a const alias of the runner’s expect, and leaves one that may be written again unknown', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/alias.test.ts': `
+        import { expect as runnerExpect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        const expect = runnerExpect;
+        test('const alias', () => { expect(svc.price(1)).toBe(2); });
+      `,
+      'test/written.test.ts': `
+        import { expect as runnerExpect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        let expect: any = runnerExpect;
+        expect = () => ({ toBe() {} });
+        test('written alias', () => { expect(svc.price(1)).toBe(2); });
+      `,
+      'test/fake.test.ts': `
+        import { test } from 'vitest';
+        import { svc } from '../src/svc';
+        const fake: any = () => ({ toBe() {} });
+        const expect = fake;
+        test('alias of a fake', () => { expect(svc.price(1)).toBe(2); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+    const asserted = (name: string) => byName(tests, name).targetCalls.some((call) => call.asserted);
+
+    expect(asserted('const alias')).toBe(true);
+    for (const name of ['written alias', 'alias of a fake']) expect(asserted(name), name).toBe(false);
+  });
+
+  it('takes a container handed through a cast as handed itself', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/cast.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        function make(): object { return {}; }
+        const holder = make();
+        Object.assign(holder as any, { svc });
+        const plain = make();
+        Object.assign(plain as any, { n: 1 });
+        function check(o) { expect(o.svc.price(1)).toBe(2); }
+        test('cast container', () => { check(holder); });
+        test('plain cast container', () => { check(plain); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    expect(byName(tests, 'cast container').suspicions).toContain('opaque_call');
+    expect(byName(tests, 'plain cast container').suspicions).not.toContain('opaque_call');
+  });
+
+  it('reads arguments only where the name is the value, not a key', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/arguments.test.ts': `
+        import { test } from 'node:test';
+        import { value } from '../src/svc';
+        test('key named arguments', (t) => { const { arguments: args } = { arguments: [] as unknown[] }; value(args.length); });
+        test('real arguments', function (t) { const all = arguments; value(all.length); });
+      `,
+    });
+    const { tests } = inventory(root, node.recognition);
+
+    expect(byName(tests, 'key named arguments').suspicions).toContain('no_assertion');
+    expect(byName(tests, 'real arguments').suspicions).not.toContain('no_assertion');
   });
 });

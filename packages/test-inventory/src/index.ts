@@ -12433,7 +12433,7 @@ function projectValueCalledThroughParameter(node: Invocation, body: ts.Node, ctx
   if (!ts.isCallExpression(node) || !fn || !isFunctionLike(fn)) return false;
   const { checker } = ctx;
   const nodes = descendants(fn);
-  const readsArguments = nodes.some((each) => ts.isIdentifier(each) && each.text === 'arguments');
+  const readsArguments = nodes.some(argumentsReference);
   const mayRun = (parameter: ts.ParameterDeclaration, given: ts.Type, readable: boolean): boolean => {
     const name = parameter.name;
 
@@ -13503,10 +13503,12 @@ function storesProjectValue(
     )
       chain = chain.parent;
     const parent = chain.parent;
+    // The container itself, also through `(…)`, `as`, `satisfies` or `!` (`Object.assign(holder as any, …)`).
+    const direct = skipValueWrappers(chain as ts.Expression) === node;
 
     // `holder.svc = svc`, `holder.list[0] = svc`, `holder.n += x`.
     if (
-      chain !== node &&
+      !direct &&
       ts.isBinaryExpression(parent) &&
       parent.left === chain &&
       parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
@@ -13521,20 +13523,16 @@ function storesProjectValue(
       );
 
     // `holder.push(svc)`, `holder.items.set(k, svc)`.
-    if (chain !== node && ts.isCallExpression(parent) && parent.expression === chain) return handed(parent);
+    if (!direct && ts.isCallExpression(parent) && parent.expression === chain) return handed(parent);
 
     // `Object.assign(holder, { svc })`: handed to a call with one. A member handed on (`sign(keys.privateKey)`) puts
     // nothing in the container.
-    if (
-      chain === node &&
-      ts.isCallExpression(parent) &&
-      parent.arguments.some((argument) => argument === chain)
-    )
+    if (direct && ts.isCallExpression(parent) && parent.arguments.some((argument) => argument === chain))
       // Or handed to project code, or to a local function naming any, which may put project code in it.
       return handed(parent) || calleeMayStore(parent, chain as ts.Expression, ctx, seen);
 
     // A primitive member read out of it (`const alg = tc.alg`) takes nothing of the container with it.
-    if (chain !== node && primitiveType(checker.getTypeAtLocation(chain))) return false;
+    if (!direct && primitiveType(checker.getTypeAtLocation(chain))) return false;
 
     // Put in a literal handed straight to the standard library or a package with no project code
     // (`new Request(url, { body })`): nothing there puts project code in it.
@@ -14043,6 +14041,29 @@ function unrelatedFirstParameter(fn: ts.SignatureDeclaration, checker: ts.TypeCh
 }
 
 /** Whether a function's body reads `arguments` (also in an arrow function inside it, which shares it). */
+/**
+ * Whether a node reads a function's `arguments`: the name used as a value, not a property name, a key
+ * (`{ arguments: [] }`, `const { arguments: args } = …`), a member name or a type.
+ */
+function argumentsReference(node: ts.Node): boolean {
+  if (!ts.isIdentifier(node) || node.text !== 'arguments' || inTypePosition(node)) return false;
+  const parent = node.parent;
+
+  return !(
+    ((ts.isPropertyAccessExpression(parent) ||
+      ts.isPropertyAssignment(parent) ||
+      ts.isMethodDeclaration(parent) ||
+      ts.isPropertyDeclaration(parent) ||
+      ts.isPropertySignature(parent) ||
+      ts.isGetAccessorDeclaration(parent) ||
+      ts.isSetAccessorDeclaration(parent)) &&
+      parent.name === node) ||
+    (ts.isBindingElement(parent) && parent.propertyName === node) ||
+    ts.isQualifiedName(parent) ||
+    ((ts.isLabeledStatement(parent) || ts.isBreakOrContinueStatement(parent)) && parent.label === node)
+  );
+}
+
 function readsArguments(fn: ts.Node): boolean {
   const body = (fn as ts.FunctionLikeDeclaration).body;
   let found = false;
@@ -14061,12 +14082,7 @@ function readsArguments(fn: ts.Node): boolean {
     )
       return;
 
-    if (
-      ts.isIdentifier(node) &&
-      node.text === 'arguments' &&
-      !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node) &&
-      !(ts.isPropertyAssignment(node.parent) && node.parent.name === node)
-    ) {
+    if (argumentsReference(node)) {
       found = true;
 
       return;
@@ -16253,7 +16269,7 @@ function isExpectCall(node: ts.CallExpression): boolean {
  * the file declares itself (a variable, parameter, `catch` binding, destructured name, function or class), which is not
  * the runner's. `unknown`: an import of a local module that is not shown to re-export a package's.
  */
-function assertionBinding(identifier: ts.Identifier): 'runner' | 'local' | 'unknown' {
+function assertionBinding(identifier: ts.Identifier, depth = 0): 'runner' | 'local' | 'unknown' {
   const declarations = runnerChecker?.getSymbolAtLocation(identifier)?.declarations ?? [];
   let unknown = false;
 
@@ -16276,6 +16292,26 @@ function assertionBinding(identifier: ts.Identifier): 'runner' | 'local' | 'unkn
       !ts.isImportClause(declaration) &&
       !ts.isNamespaceImport(declaration)
     ) {
+      // `const expect = runnerExpect`: what the alias stands for. One that may be written again, or a chain too long to
+      // follow, is not known.
+      const aliased =
+        ts.isVariableDeclaration(declaration) && declaration.initializer
+          ? skipValueWrappers(declaration.initializer)
+          : undefined;
+
+      if (aliased && ts.isIdentifier(aliased) && ts.isVariableDeclaration(declaration)) {
+        const fixed =
+          ts.isIdentifier(declaration.name) &&
+          runnerChecker !== undefined &&
+          bindingFixed(declaration.name, runnerChecker);
+        const target = fixed && depth < ALIAS_DEPTH ? assertionBinding(aliased, depth + 1) : 'unknown';
+
+        if (target === 'local') return 'local';
+
+        if (target === 'unknown') unknown = true;
+        continue;
+      }
+
       // `const { expect } = require('@jest/globals')`, `const expect = require('chai').expect`: as the same import.
       const required = requiredBinding(declaration);
 
