@@ -3947,4 +3947,58 @@ describe('test contexts and ordinary helpers', () => {
     expect.soft(byName(tests, 'local call handed project code').suspicions).toContain('opaque_call');
     expect.soft(byName(tests, 'local call handed plain code').suspicions).not.toContain('opaque_call');
   });
+
+  it('takes a function named only as a hook callback as running where that hook runs', () => {
+    const app = 'export class App { on(handler: () => void) { handler(); } }\n';
+    const header = `
+        import { beforeEach, describe, expect, test } from 'vitest';
+        import { App } from '../src/app';
+        let hit = false;
+        function setup() { new App().on(() => { hit = true; }); }
+    `;
+    const root = tempProject({
+      'src/app.ts': app,
+      'test/later.test.ts': `${header}
+        test('constant', () => { expect(hit).toBe(false); });
+        describe('later', () => { beforeEach(setup); test('other', () => {}); });
+      `,
+      'test/inside.test.ts': `${header}
+        describe('suite', () => { beforeEach(setup); test('inside the suite', () => { expect(hit).toBe(true); }); });
+      `,
+      'test/outer.test.ts': `${header}
+        beforeEach(setup);
+        test('under an outer hook', () => { expect(hit).toBe(true); });
+      `,
+      'test/called.test.ts': `${header}
+        test('constant beside a call', () => { expect(hit).toBe(false); });
+        describe('later', () => { beforeEach(setup); test('other', () => { setup(); }); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    expect.soft(byName(tests, 'constant').suspicions).not.toContain('opaque_call');
+    expect.soft(byName(tests, 'constant').suspicions).toContain('target_not_called');
+    for (const name of ['inside the suite', 'under an outer hook', 'constant beside a call'])
+      expect.soft(byName(tests, name).suspicions, name).toContain('opaque_call');
+  });
+
+  it('applies the default of a destructured parameter before judging the defaults inside it', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/outer-default.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        function check({ n = svc.price(1) }: any = { n: 2 }) { expect(n).toBe(2); }
+        function empty({ n = svc.price(1) }: any = {}) { expect(n).toBe(2); }
+        test('outer default gives the key', () => { check(); });
+        test('outer default lacks the key', () => { empty(); });
+        test('argument lacks the key', () => { check({}); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    expect.soft(byName(tests, 'outer default gives the key').suspicions).not.toContain('opaque_call');
+    for (const name of ['outer default lacks the key', 'argument lacks the key'])
+      expect.soft(byName(tests, name).suspicions, name).toContain('opaque_call');
+  });
 });

@@ -12063,80 +12063,31 @@ function assertionReadsProjectSideEffect(
     return ts.isIdentifier(root) ? root : undefined;
   };
 
-  /**
-   * Whether code at a node can run for the analysed test: not inside another test's callback, nor inside a hook of a
-   * suite that does not enclose the test; in the test itself, its suites' hooks, or at module or suite level.
-   */
   // Subtests of the test known not to run (`t.test(name, { skip: true }, fn)`) write nothing for it.
   const notRun = skippedSubtestBodies(body, checker).definite;
   /**
-   * Whether a function is shown never to run: declared by name (a function declaration, or a `const` holding a
-   * function) that is neither exported nor referenced anywhere in the file. Anything else may run.
+   * The uses of a function declared by name (a function declaration, or a variable holding a function) in the file,
+   * each through any parentheses around it; undefined when it is not such a function or is exported, so that it may
+   * run from anywhere.
    */
-  /**
-   * Whether a function declaration, or a `const` holding a function, is named only as the callback of test
-   * registrations (`test('writes', writer)`), never exported or used otherwise: it runs as those tests, not as the
-   * analysed one (whose own callback is its body). Any other use (a call, an export, a value handed on) may run it
-   * anywhere.
-   */
-  const otherTestsCallback = (fn: ts.Node): boolean => {
+  const namedFunctionUses = (fn: ts.Node): ts.Node[] | undefined => {
     const name = nameOf(fn);
     const declaration = ts.isFunctionDeclaration(fn) ? fn : fn.parent;
 
-    if (
-      !name ||
-      !ts.isIdentifier(name) ||
-      (ts.isVariableDeclaration(declaration) &&
-        (ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) === 0)
-    )
-      return false;
+    if (!name || !ts.isIdentifier(name)) return undefined;
     const holder = ts.isVariableDeclaration(declaration) ? declaration.parent.parent : declaration;
 
     if (
       ts.canHaveModifiers(holder) &&
       (ts.getModifiers(holder) ?? []).some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword)
     )
-      return false;
-    const symbol = checker.getSymbolAtLocation(name);
-    const references = descendants(source).filter(
-      (node): node is ts.Identifier =>
-        ts.isIdentifier(node) &&
-        node !== name &&
-        (ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
-          ? checker.getShorthandAssignmentValueSymbol(node.parent)
-          : checker.getSymbolAtLocation(node)) === symbol,
-    );
-
-    return (
-      symbol !== undefined &&
-      references.length > 0 &&
-      references.every((reference) => {
-        let argument: ts.Node = reference;
-
-        while (ts.isParenthesizedExpression(argument.parent)) argument = argument.parent;
-        const call = argument.parent;
-
-        return ts.isCallExpression(call) && testRegistration(call)?.callback === argument;
-      })
-    );
-  };
-  const unreferencedFunction = (fn: ts.Node): boolean => {
-    const name = nameOf(fn);
-    const declaration = ts.isFunctionDeclaration(fn) ? fn : fn.parent;
-
-    if (!name || !ts.isIdentifier(name)) return false;
-    const holder = ts.isVariableDeclaration(declaration) ? declaration.parent.parent : declaration;
-
-    if (
-      ts.canHaveModifiers(holder) &&
-      (ts.getModifiers(holder) ?? []).some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword)
-    )
-      return false;
+      return undefined;
     const symbol = checker.getSymbolAtLocation(name);
 
-    return (
-      symbol !== undefined &&
-      !descendants(source).some(
+    if (symbol === undefined) return undefined;
+
+    return descendants(source)
+      .filter(
         (node) =>
           ts.isIdentifier(node) &&
           node !== name &&
@@ -12144,57 +12095,103 @@ function assertionReadsProjectSideEffect(
             ? checker.getShorthandAssignmentValueSymbol(node.parent)
             : checker.getSymbolAtLocation(node)) === symbol,
       )
-    );
+      .map((reference) => {
+        let use: ts.Node = reference;
+
+        while (ts.isParenthesizedExpression(use.parent)) use = use.parent;
+
+        return use;
+      });
   };
+  /** The hook a call registers (`beforeEach(fn)`), by the runner's name for it; undefined for any other call. */
+  const hookOf = (call: ts.CallExpression): string | undefined => {
+    const hook = runnerExport(skipParens(call.expression))?.name;
+
+    return hook !== undefined && runner.hooks.has(hook) ? hook : undefined;
+  };
+  /**
+   * Whether a hook registered by `call` runs for the analysed test before it: a setup hook of a suite that encloses
+   * it; a teardown hook (`afterEach`) of an enclosing suite once an earlier test of it may have run, or one of a suite
+   * that ended before the test (an earlier sibling suite's `afterAll`).
+   */
+  const hookRunsForTest = (call: ts.CallExpression, hook: string): boolean => {
+    let suite: ts.Node | undefined = call.parent;
+
+    while (
+      suite &&
+      !ts.isSourceFile(suite) &&
+      !(isFunction(suite) && ts.isCallExpression(suite.parent) && describeRegistration(suite.parent))
+    )
+      suite = suite.parent;
+    const scope = suite ?? source;
+    const encloses = ts.isSourceFile(scope) || contains(scope, body);
+
+    if (runner.setup.has(hook)) return encloses;
+    const start = body.parent.getStart();
+    // A test registered in the scope before the analysed one. One known not to run (`it.skip`, `xit`, `it.todo`, in a
+    // `describe.skip`) is no evidence; one skipped only on a condition (`skipIf(cond)`, `runIf(cond)`) may have run.
+    const earlierTest = descendants(scope).some(
+      (each) =>
+        ts.isCallExpression(each) &&
+        each.getEnd() < start &&
+        testRegistration(each) !== undefined &&
+        !surelyNotRun(each),
+    );
+
+    return runner.afterEach.has(hook)
+      ? encloses && earlierTest
+      : !encloses && scope.getEnd() < start && earlierTest;
+  };
+  /**
+   * Whether a function declared by name runs for the analysed test, when every use of it is known: never used, it never
+   * runs; named only as the callback of registrations (`test('writes', writer)`, `beforeEach(setup)`), it runs as those
+   * tests, not the analysed one (whose own callback is its body), and as those hooks where they run for it (see
+   * `hookRunsForTest`). Undefined when it is exported or used any other way (a call, a value handed on), so that it may
+   * run anywhere.
+   */
+  const namedFunctionRuns = (fn: ts.Node): boolean | undefined => {
+    const uses = namedFunctionUses(fn);
+
+    if (uses === undefined) return undefined;
+    let runs = false;
+
+    for (const use of uses) {
+      const call = use.parent;
+
+      if (!ts.isCallExpression(call)) return undefined;
+
+      if (testRegistration(call)?.callback === use) continue;
+      const hook = hookOf(call);
+
+      if (hook === undefined || !call.arguments.includes(use as ts.Expression)) return undefined;
+      runs ||= hookRunsForTest(call, hook);
+    }
+
+    return runs;
+  };
+  /**
+   * Whether code at a node can run for the analysed test: not inside another test's callback, nor inside a hook of a
+   * suite that does not enclose the test, nor in a function declared by name that only those run; in the test itself,
+   * its suites' hooks, or at module or suite level.
+   */
   const runsForTest = (node: ts.Node): boolean => {
     if (notRun.some((fn) => contains(fn, node))) return false;
 
     for (let current: ts.Node = node.parent; current && !ts.isSourceFile(current); current = current.parent) {
       if (current === body.parent) return true;
 
-      // A named function nothing references or exports never runs: what it writes cannot decide the assertion. Nor
-      // does, for this test, one named only as the callback of other tests (`test('writes', writer)`).
-      if (isFunctionLike(current) && (unreferencedFunction(current) || otherTestsCallback(current)))
-        return false;
+      // A function declared by name whose every use is known runs where those uses run it (see `namedFunctionRuns`).
+      const named = isFunctionLike(current) ? namedFunctionRuns(current) : undefined;
+
+      if (named !== undefined) return named;
 
       if (!isFunction(current) || !ts.isCallExpression(current.parent)) continue;
       const call = current.parent;
 
       if (testRegistration(call) !== undefined) return false;
+      const hook = hookOf(call);
 
-      const hook = runnerExport(skipParens(call.expression))?.name ?? '';
-
-      if (runner.hooks.has(hook)) {
-        let suite: ts.Node | undefined = call.parent;
-
-        while (
-          suite &&
-          !ts.isSourceFile(suite) &&
-          !(isFunction(suite) && ts.isCallExpression(suite.parent) && describeRegistration(suite.parent))
-        )
-          suite = suite.parent;
-        const scope = suite ?? source;
-        const encloses = ts.isSourceFile(scope) || contains(scope, body);
-
-        if (runner.setup.has(hook)) return encloses;
-        const start = body.parent.getStart();
-        // A test registered in the scope before the analysed one.
-        // One known not to run (`it.skip`, `xit`, `it.todo`, in a `describe.skip`) is no evidence; one skipped only
-        // on a condition (`skipIf(cond)`, `runIf(cond)`) may have run.
-        const earlierTest = descendants(scope).some(
-          (each) =>
-            ts.isCallExpression(each) &&
-            each.getEnd() < start &&
-            testRegistration(each) !== undefined &&
-            !surelyNotRun(each),
-        );
-
-        // A teardown hook runs after a test: before the analysed one only when another test of its scope ran first
-        // (`afterEach` of an enclosing suite), or when its suite ended before (an earlier sibling suite's `afterAll`).
-        return runner.afterEach.has(hook)
-          ? encloses && earlierTest
-          : !encloses && scope.getEnd() < start && earlierTest;
-      }
+      if (hook !== undefined) return hookRunsForTest(call, hook);
     }
 
     return true;
@@ -12831,12 +12828,27 @@ function projectValueCalledThroughParameter(node: Invocation, body: ts.Node, ctx
       defaultMayRunProject(initializer, ctx) ||
       (!builtinValue(initializer, checker) && mayBeProjectValue(initializer, ctx, new Set())));
 
+  // What is destructured: the argument, or the parameter's own default when the argument may be missing or `undefined`
+  // (`function check({ n = svc.price(1) } = { n: 2 })` called `check()`); both when either may be.
+  const destructured = (
+    parameter: ts.ParameterDeclaration,
+    index: number,
+  ): (ts.Expression | null | undefined)[] => {
+    const argument = index < position || exact ? landed[index] : null;
+
+    if (argument === undefined) return [parameter.initializer];
+
+    if (argument !== null && !mayBeUndefined(argument, checker)) return [argument];
+
+    return parameter.initializer ? [argument, parameter.initializer] : [argument];
+  };
+
   if (
     fn.parameters.some(
       (parameter, index) =>
         !ts.isIdentifier(parameter.name) &&
         patternDefaults(parameter.name).some((initializer) =>
-          patternDefault(initializer, index < position || exact ? landed[index] : null),
+          destructured(parameter, index).some((value) => patternDefault(initializer, value)),
         ),
     )
   )
