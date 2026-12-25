@@ -11599,8 +11599,11 @@ function inTypePosition(node: ts.Node): boolean {
 function defaultLibrary(declaration: ts.Node): boolean {
   const file = declaration.getSourceFile();
 
-  return file.isDeclarationFile && /[\\/]typescript[\\/]lib[\\/]lib\.[^\\/]*\.d\.ts$/.test(file.fileName);
+  // By where the compiler's own library is, so a file in the project named alike (`typescript/lib/lib.x.d.ts`) is not.
+  return file.isDeclarationFile && path.dirname(path.resolve(file.fileName)) === DEFAULT_LIBRARY_DIRECTORY;
 }
+
+const DEFAULT_LIBRARY_DIRECTORY = path.dirname(path.resolve(ts.getDefaultLibFilePath({})));
 
 /**
  * Whether a test's callback uses its context in any way but a direct member call the inventory reads: the context
@@ -13535,10 +13538,20 @@ function tableOfPrimitives(table: ts.Expression, checker: ts.TypeChecker): boole
 }
 
 /**
- * Whether a local container is ever given project code after it is made: a member written (`holder.svc = svc`,
- * `holder[k] = svc`), a method of it or a member called with one (`holder.push(svc)`, `map.set(k, svc)`), or it handed to
- * a call with one (`Object.assign(holder, { svc })`) or to project code. A container that escapes under another name
- * (`const alias = holder`, returned, put in a literal) may be given anything there, so it counts too.
+ * Whether a local container may be given project code after it is made. Every use of its name counts as one through
+ * which it may (it escapes) except the uses shown safe:
+ * 1. a write of a member of it, one level down, of a value that is not project code (`holder.n = 1`; also by a
+ *    `for…of` loop), and the name itself written again;
+ * 2. a method of it or of a member called with no project code (`holder.push(1)`);
+ * 3. a member read that gives a primitive, or a read of it or a member only as a value (`holder.n + 1`,
+ *    `typeof holder.x`, `if (holder)`);
+ * 4. it handed itself to a call that copies or only reads it (`JSON.stringify`, `String`, `Number`, `Object.keys`,
+ *    `Array.isArray`, `structuredClone`, an assertion), or to a local function whose parameter is shown not to store
+ *    project code in it (see `calleeMayStore`), or put in a literal handed straight to such a call (`new Request(url,
+ *    { body })`, see `literalHandedToLibrary`);
+ * 5. a name in a type.
+ * Anything else (an alias, a return, a literal, a spread, a member that is an object handed on, a call of project code
+ * or of a package) may give it project code that is not followed.
  */
 function storesProjectValue(
   name: ts.Identifier,
@@ -13553,80 +13566,170 @@ function storesProjectValue(
   if (symbol === undefined) return true;
 
   return identifiersNamed(name.getSourceFile(), name.text).some((node) => {
-    if (node === name) return false;
+    if (node === name || inTypePosition(node)) return false;
 
     // A shorthand (`{ holder }`) stands for the variable, not the property.
     if (valueSymbolAt(node, checker) !== symbol) return false;
     let chain: ts.Node = node;
+    let depth = 0;
 
-    while (
-      valueWrapper(chain.parent) ||
-      ((ts.isPropertyAccessExpression(chain.parent) || ts.isElementAccessExpression(chain.parent)) &&
-        chain.parent.expression === chain)
-    )
-      chain = chain.parent;
+    for (;;) {
+      const parent = chain.parent;
+
+      if (valueWrapper(parent)) chain = parent;
+      else if (
+        (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) &&
+        parent.expression === chain
+      ) {
+        chain = parent;
+        depth++;
+      } else break;
+    }
     const parent = chain.parent;
-    // The container itself, also through `(…)`, `as`, `satisfies` or `!` (`Object.assign(holder as any, …)`).
-    const direct = skipValueWrappers(chain as ts.Expression) === node;
-
-    // `holder.svc = svc`, `holder.list[0] = svc`, `holder.n += x`.
-    if (
-      !direct &&
+    const assignment =
       ts.isBinaryExpression(parent) &&
       parent.left === chain &&
       parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
-      parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment
-    )
-      return mayBeProjectValue(parent.right, ctx, seen);
-
-    // `for (holder.svc of [svc])`: each element is written to the member (a `for…in` writes keys, strings).
-    if (
-      !direct &&
-      (ts.isForOfStatement(parent) || ts.isForInStatement(parent)) &&
-      parent.initializer === chain
-    )
-      return ts.isForOfStatement(parent) && mayBeProjectValue(parent.expression, ctx, seen);
-    const handed = (call: ts.CallExpression) =>
-      call.arguments.some(
+      parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment;
+    const handed = (call: ts.CallExpression | ts.NewExpression) =>
+      (call.arguments ?? []).some(
         (argument) =>
           argument !== chain &&
           mayBeProjectValue(ts.isSpreadElement(argument) ? argument.expression : argument, ctx, seen),
       );
+    const argumentOf = (call: ts.Node): call is ts.CallExpression =>
+      ts.isCallExpression(call) && call.arguments.some((argument) => argument === chain);
+    // Handed to a call that does not keep it: an assertion, a copying call of the standard library, or a local
+    // function whose parameter is shown not to store project code in it.
+    const handedOn = (call: ts.CallExpression) => {
+      if (handed(call)) return true;
 
-    // `holder.push(svc)`, `holder.items.set(k, svc)`.
-    if (!direct && ts.isCallExpression(parent) && parent.expression === chain) return handed(parent);
+      if (isExpectCall(call) || isAssertCall(call) || matcherCall(call)) return false;
+      const callee = skipValueWrappers(call.expression);
+      const kind = calleeKind(ts.isPropertyAccessExpression(callee) ? callee.name : callee, ctx);
 
-    // `Object.assign(holder, { svc })`: handed to a call with one. A member handed on (`sign(keys.privateKey)`) puts
-    // nothing in the container.
-    if (direct && ts.isCallExpression(parent) && parent.arguments.some((argument) => argument === chain))
-      // Or handed to project code, or to a local function naming any, which may put project code in it.
-      return handed(parent) || calleeMayStore(parent, chain as ts.Expression, ctx, seen);
+      // `Object.assign(holder, { n: 1 })` writes only what it is handed, and gives the container back: kept only when
+      // that is not used.
+      if (
+        call.arguments[0] === chain &&
+        ts.isExpressionStatement(call.parent) &&
+        standardCall(call, 'Object.assign', checker)
+      )
+        return false;
 
-    // A primitive member read out of it (`const alg = tc.alg`) takes nothing of the container with it.
-    if (!direct && primitiveType(checker.getTypeAtLocation(chain))) return false;
+      if (kind === 'external') return !copyingCall(call, checker);
 
-    // Put in a literal handed straight to the standard library or a package with no project code
-    // (`new Request(url, { body })`): nothing there puts project code in it.
-    if (
-      (ts.isPropertyAssignment(parent) && parent.initializer === chain) ||
-      ts.isShorthandPropertyAssignment(parent) ||
-      ts.isArrayLiteralExpression(parent)
-    )
-      return !literalHandedToLibrary(parent, ctx, seen, held ?? checker.getTypeAtLocation(node));
+      if (kind === 'local' || kind === 'impure')
+        return calleeMayStore(call, chain as ts.Expression, ctx, seen);
 
-    // Escaped under another name (`const alias = holder`, `x = holder`, returned, put in a literal): what is written
-    // through that is not followed.
-    return (
-      // A parameter default (`function fill(h = holder)`, `({ h = holder })`) is an alias of it too.
-      ((ts.isVariableDeclaration(parent) || ts.isParameter(parent) || ts.isBindingElement(parent)) &&
-        parent.initializer === chain) ||
-      (ts.isBinaryExpression(parent) &&
-        parent.right === chain &&
-        parent.operatorToken.kind === ts.SyntaxKind.EqualsToken) ||
-      ts.isReturnStatement(parent) ||
-      (ts.isArrowFunction(parent) && parent.body === chain)
-    );
+      return true;
+    };
+
+    if (depth === 0) {
+      // The name itself written again: what it then holds is judged with its binding.
+      if (assignment && (parent as ts.BinaryExpression).operatorToken.kind === ts.SyntaxKind.EqualsToken)
+        return false;
+
+      // Read only as a value (`if (holder)`, `typeof holder`).
+      if (primitiveUse(chain)) return false;
+
+      // Called itself: a function or class written here keeps what it is called with only through writes to its name,
+      // which are uses judged here too; any other (`done()`) only when called with nothing that may be project code.
+      if ((ts.isCallExpression(parent) || ts.isNewExpression(parent)) && parent.expression === chain)
+        return (
+          !(ts.isFunctionDeclaration(name.parent) || ts.isClassDeclaration(name.parent)) && handed(parent)
+        );
+
+      // Iterated by a loop binding each element to a name (`for (const tc of cases)`): what is written through
+      // those names is what is written to its elements.
+      if (ts.isForOfStatement(parent) && parent.expression === chain) {
+        const list = parent.initializer;
+        const names = ts.isVariableDeclarationList(list)
+          ? list.declarations.flatMap((declaration) =>
+              ts.isIdentifier(declaration.name)
+                ? [declaration.name]
+                : declaration.name.elements.flatMap((element) =>
+                    !ts.isOmittedExpression(element) && ts.isIdentifier(element.name)
+                      ? [element.name]
+                      : [undefined],
+                  ),
+            )
+          : [undefined];
+
+        return names.some((each) => each === undefined || storesProjectValue(each, ctx, seen));
+      }
+
+      // Handed itself to a call.
+      if (argumentOf(parent)) return handedOn(parent);
+
+      // Spread into a call or a literal, of only primitives (`first(...pair, svc)`).
+      if (ts.isSpreadElement(parent) || ts.isSpreadAssignment(parent))
+        return (
+          !(ts.isCallExpression(parent.parent) || ts.isArrayLiteralExpression(parent.parent)) ||
+          !spreadsPrimitives(checker.getTypeAtLocation(chain), checker)
+        );
+
+      // Put in a literal handed straight to a copying call (`new Request(url, { body })`).
+      if (
+        (ts.isPropertyAssignment(parent) && parent.initializer === chain) ||
+        ts.isShorthandPropertyAssignment(parent) ||
+        ts.isArrayLiteralExpression(parent)
+      )
+        return !literalHandedToLibrary(parent, ctx, seen, held ?? checker.getTypeAtLocation(node));
+
+      return true;
+    }
+
+    // A member written, one level down, with what is not project code.
+    if (assignment) return depth > 1 || mayBeProjectValue((parent as ts.BinaryExpression).right, ctx, seen);
+
+    // `for (holder.svc of [svc])`: each element written to the member (a `for…in` writes keys, strings).
+    if ((ts.isForOfStatement(parent) || ts.isForInStatement(parent)) && parent.initializer === chain)
+      return depth > 1 || (ts.isForOfStatement(parent) && mayBeProjectValue(parent.expression, ctx, seen));
+
+    // A method of it, or of a member, called with nothing that may be project code.
+    if (ts.isCallExpression(parent) && parent.expression === chain) return handed(parent);
+
+    // A member handed to a call that does not keep it (`check(holder.n)`), the same as the container.
+    if (argumentOf(parent)) return handedOn(parent);
+
+    // A member read that gives a primitive, or read only as a value.
+    if (primitiveType(checker.getTypeAtLocation(chain)) || primitiveUse(chain)) return false;
+
+    // A member that is an object, handed on, aliased, spread or put anywhere: it may be shared with the container.
+    return true;
   });
+}
+
+/** Whether a call is one of the standard library's that copies or only reads its arguments (see `COPYING_CALLS`). */
+function copyingCall(call: ts.CallExpression, checker: ts.TypeChecker): boolean {
+  return [...COPYING_CALLS].some((name) => standardCall(call, name, checker));
+}
+
+/** Whether a call is of a given function of the standard library (`JSON.stringify`), not of one named alike. */
+function standardCall(call: ts.CallExpression, name: string, checker: ts.TypeChecker): boolean {
+  const callee = skipValueWrappers(call.expression);
+  const qualified =
+    ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression)
+      ? `${callee.expression.text}.${callee.name.text}`
+      : ts.isIdentifier(callee)
+        ? callee.text
+        : undefined;
+
+  if (qualified !== name) return false;
+  const declarations = checker.getSymbolAtLocation(
+    ts.isPropertyAccessExpression(callee) ? callee.name : callee,
+  )?.declarations;
+
+  return declarations !== undefined && declarations.length > 0 && declarations.every(defaultLibrary);
+}
+
+/** Whether spreading a value of a type gives only primitives (`...[1, 2]`, a `number[]`). */
+function spreadsPrimitives(type: ts.Type, checker: ts.TypeChecker): boolean {
+  if (!checker.isArrayType(type) && !checker.isTupleType(type)) return false;
+  const element = checker.getIndexTypeOfType(type, ts.IndexKind.Number);
+
+  return element !== undefined && primitiveType(element);
 }
 
 /**
@@ -14177,6 +14280,9 @@ function readsArguments(fn: ts.Node): boolean {
     }
     ts.forEachChild(node, visit);
   };
+
+  // Parameter defaults run with the function's `arguments` too (`function check(o = arguments[1])`, also in a pattern).
+  for (const parameter of (fn as ts.FunctionLikeDeclaration).parameters ?? []) visit(parameter);
 
   if (body !== undefined) visit(body);
 

@@ -3208,4 +3208,136 @@ describe('test contexts and ordinary helpers', () => {
     expect(byName(tests, 'declared class').suspicions).not.toContain('no_assertion');
     expect(byName(tests, 'library class').suspicions).toContain('no_assertion');
   });
+
+  it('takes every use of a container as an escape but the forms shown not to give it project code', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/allowlist.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        function check(o) { expect(o.price(1)).toBe(2); }
+        function fill(n: any) { n.svc = svc; }
+        const h1: any = { nested: {} };
+        fill(h1.nested);
+        const h2: any = { nested: {} };
+        const box = { ...h2 };
+        box.nested.svc = svc;
+        const h3: any = { nested: {} };
+        Object.assign({}, h3).nested.svc = svc;
+        class Keep { constructor(public h: any) {} }
+        const h4: any = {};
+        new Keep(h4).h.svc = svc;
+        const h5: any = {};
+        function wrap() { return [h5]; }
+        wrap()[0].svc = svc;
+        const wrote: any = { list: [] };
+        wrote.n = 1;
+        wrote.list.push(1);
+        for (wrote.k of [1, 2]);
+        const reads: any = { n: 1, x: 'a' };
+        void (reads.n + 1);
+        void (typeof reads.x);
+        if (reads) void 0;
+        function readOnly(h: { n: number }) { return h.n + 1; }
+        const c1: any = { n: 1 };
+        JSON.stringify(c1);
+        const c2: any = { n: 1 };
+        String(c2);
+        const c3: any = { n: 1 };
+        Number(c3);
+        const c4: any = { n: 1 };
+        Object.keys(c4);
+        const c5: any = { n: 1 };
+        Array.isArray(c5);
+        const c6: any = { n: 1 };
+        structuredClone(c6);
+        const c7: any = { n: 1 };
+        readOnly(c7);
+        const typed: any = {};
+        type Shape = typeof typed;
+        const shaped: Shape = {};
+        void shaped;
+        test('member handed to a writer', () => { check(h1.nested.svc); });
+        test('spread copy shares a member', () => { check(h2.nested.svc); });
+        test('Object.assign source', () => { check(h3.nested.svc); });
+        test('handed to a constructor', () => { check(h4.svc); });
+        test('returned in a literal', () => { check(h5.svc); });
+        test('member writes', () => { check(wrote.svc); });
+        test('primitive reads', () => { check(reads.svc); });
+        test('copying call 1', () => { check(c1.svc); });
+        test('copying call 2', () => { check(c2.svc); });
+        test('copying call 3', () => { check(c3.svc); });
+        test('copying call 4', () => { check(c4.svc); });
+        test('copying call 5', () => { check(c5.svc); });
+        test('copying call 6', () => { check(c6.svc); });
+        test('copying call 7', () => { check(c7.svc); });
+        test('type position', () => { check(typed.svc); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of [
+      'member handed to a writer',
+      'spread copy shares a member',
+      'Object.assign source',
+      'handed to a constructor',
+      'returned in a literal',
+    ])
+      expect.soft(byName(tests, name).suspicions, name).toContain('opaque_call');
+    for (const name of [
+      'member writes',
+      'primitive reads',
+      'type position',
+      ...[1, 2, 3, 4, 5, 6, 7].map((i) => `copying call ${i}`),
+    ])
+      expect.soft(byName(tests, name).suspicions, name).not.toContain('opaque_call');
+  });
+
+  it('reads arguments in parameter defaults as the function’s', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/default-arguments.test.ts': `
+        import { test } from 'node:test';
+        import { value } from '../src/svc';
+        function viaDefault(t, first = arguments[0]) {
+          void first;
+          t.assert.equal(1, 1);
+        }
+        function viaPattern(t, { first = arguments[0] } = {}) {
+          void first;
+          t.assert.equal(1, 1);
+        }
+        function plain(t, n = 1) {
+          t.assert.equal(value(n), 2);
+        }
+        test('parameter default', viaDefault);
+        test('pattern default', viaPattern);
+        test('plain default', plain);
+      `,
+    });
+    const { tests } = inventory(root, node.recognition);
+
+    for (const name of ['parameter default', 'pattern default'])
+      expect.soft(byName(tests, name).suspicions, name).toContain('opaque_call');
+    expect.soft(byName(tests, 'plain default').suspicions).not.toContain('opaque_call');
+  });
+
+  it('takes only the compiler’s own library directory as the default library', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'types/typescript/lib/lib.fake.d.ts':
+        'declare class Fake { static [Symbol.hasInstance](x: unknown): boolean; }\n',
+      'test/spoof.test.ts': `
+        /// <reference path="../types/typescript/lib/lib.fake.d.ts" />
+        import { test } from 'node:test';
+        import { value } from '../src/svc';
+        test('named like the library', (ctx) => { if (ctx instanceof Fake) value(1); });
+        test('library class', (ctx) => { if (ctx instanceof Object) value(1); });
+      `,
+    });
+    const { tests } = inventory(root, node.recognition);
+
+    expect.soft(byName(tests, 'named like the library').suspicions).not.toContain('no_assertion');
+    expect.soft(byName(tests, 'library class').suspicions).toContain('no_assertion');
+  });
 });
