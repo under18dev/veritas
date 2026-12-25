@@ -278,3 +278,28 @@ describe('stderr past maxOutputBytes', () => {
     expect(r.stderrTail).toBeUndefined();
   });
 });
+
+describe('output past maxOutputBytes', () => {
+  const run = (script: string) =>
+    runCommand(process.execPath, ['-e', script], { cwd: tmp(), timeoutMs: 20_000, maxOutputBytes: 1000 });
+
+  it('keeps no more than the limit of a chunk that crosses it', async () => {
+    const r = await run("process.stdout.write('a'.repeat(5000))");
+
+    expect(r.stdout).toBe('a'.repeat(1000));
+  });
+
+  it('counts the limit in UTF-8 bytes and cuts between characters', async () => {
+    const r = await run("process.stdout.write('あ'.repeat(1000))");
+
+    expect(Buffer.byteLength(r.stdout)).toBeLessThanOrEqual(1000);
+    expect(r.stdout).toBe('あ'.repeat(333));
+  });
+
+  it('keeps the part of stderr past the limit in stderrTail', async () => {
+    const r = await run("process.stderr.write('x'.repeat(1500) + 'END')");
+
+    expect(r.stderr).toBe('x'.repeat(1000));
+    expect(r.stderrTail).toBe(`${'x'.repeat(500)}END`);
+  });
+});

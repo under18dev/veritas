@@ -180,6 +180,8 @@ export function runCommand(
   return new Promise((resolve) => {
     let stdout = '';
     let stderr = '';
+    // UTF-8 bytes kept of each stream, against `max` (a string's length counts UTF-16 units, not bytes).
+    const kept = { stdout: 0, stderr: 0 };
     let stderrTail: string | null = null;
     let timedOut = false;
     let settled = false;
@@ -287,11 +289,18 @@ export function runCommand(
     const onData = (stream: OutputStream, text: string) => {
       if (!text) return;
       options.onOutput?.(stream, text);
+      // Only what fits in the `max` bytes left is kept, cut between characters; the chunk that crosses the limit is
+      // not kept whole.
+      const head = fittingBytes(text, max - kept[stream]);
+      kept[stream] += Buffer.byteLength(head);
 
-      if (stream === 'stdout') {
-        if (stdout.length < max) stdout += text;
-      } else if (stderr.length < max) stderr += text;
-      else stderrTail = `${stderrTail ?? ''}${text}`.slice(-STDERR_TAIL_CHARS);
+      if (stream === 'stdout') stdout += head;
+      else {
+        stderr += head;
+        const rest = text.slice(head.length);
+
+        if (rest) stderrTail = `${stderrTail ?? ''}${rest}`.slice(-STDERR_TAIL_CHARS);
+      }
       logLines(stream, text);
     };
     const finish = (result: Partial<CommandResult>) => {
@@ -355,6 +364,16 @@ export function runCommand(
     child.on('error', (error) => finish({ spawnError: error.message }));
     child.on('close', (exitCode, signal) => finish({ exitCode, signal }));
   });
+}
+
+/** The longest start of `text` whose UTF-8 encoding takes at most `bytes` bytes, never ending in part of a character. */
+function fittingBytes(text: string, bytes: number): string {
+  if (bytes <= 0) return '';
+
+  if (Buffer.byteLength(text) <= bytes) return text;
+
+  // The decoder holds back the bytes of a character cut at the end, so only whole characters come out.
+  return new StringDecoder('utf8').write(Buffer.from(text).subarray(0, bytes));
 }
 
 /** Children in their own process group do not get the terminal's signals; end them when Veritas exits. */
