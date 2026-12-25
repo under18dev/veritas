@@ -3139,4 +3139,73 @@ describe('test contexts and ordinary helpers', () => {
       expect(byName(tests, name).suspicions, name).not.toContain('no_assertion');
     expect(byName(tests, 'instanceof Object').suspicions).toContain('no_assertion');
   });
+
+  it('follows a container through spreads and parameter defaults of the local function it is handed to', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/spread-fill.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        function check(o) { expect(o.price(1)).toBe(2); }
+        function fill(a: number, b: number, h: any) { h.svc = svc; }
+        const h1: any = {};
+        fill(...([0, 0] as const), h1);
+        const h2: any = {};
+        function byDefault(h: any = h2) { h.svc = svc; }
+        byDefault();
+        const h3: any = {};
+        function byPattern({ h = h3 }: any = {}) { h.svc = svc; }
+        byPattern();
+        const plain: any = {};
+        function fillPlain(a: number, b: number, h: any) { h.n = 1; }
+        fillPlain(...([0, 0] as const), plain);
+        test('spread before the container', () => { check(h1.svc); });
+        test('parameter default', () => { check(h2.svc); });
+        test('pattern default', () => { check(h3.svc); });
+        test('plain fill', () => { check(plain.svc); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of ['spread before the container', 'parameter default', 'pattern default'])
+      expect(byName(tests, name).suspicions, name).toContain('opaque_call');
+    expect(byName(tests, 'plain fill').suspicions).not.toContain('opaque_call');
+  });
+
+  it('reads arguments in an arrow test callback as the outer function’s, not the context', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/arrow-arguments.test.ts': `
+        import { test } from 'node:test';
+        import { value } from '../src/svc';
+        function register() {
+          test('arrow', () => { void arguments.length; value(1); });
+        }
+        register();
+        test('function', function () { const first = arguments[0]; value(first ? 1 : 2); });
+      `,
+    });
+    const { tests } = inventory(root, node.recognition);
+
+    expect(byName(tests, 'arrow').suspicions).toContain('no_assertion');
+    expect(byName(tests, 'function').suspicions).not.toContain('no_assertion');
+  });
+
+  it('exempts a context checked with instanceof only against a class of TypeScript’s own library', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'types/foo.d.ts': 'declare class Foo { static [Symbol.hasInstance](x: unknown): boolean; }\n',
+      'test/declared.test.ts': `
+        /// <reference path="../types/foo.d.ts" />
+        import { test } from 'node:test';
+        import { value } from '../src/svc';
+        test('declared class', (ctx) => { if (ctx instanceof Foo) value(1); });
+        test('library class', (ctx) => { if (ctx instanceof Object) value(1); });
+      `,
+    });
+    const { tests } = inventory(root, node.recognition);
+
+    expect(byName(tests, 'declared class').suspicions).not.toContain('no_assertion');
+    expect(byName(tests, 'library class').suspicions).toContain('no_assertion');
+  });
 });

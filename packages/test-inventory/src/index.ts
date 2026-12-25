@@ -11595,6 +11595,13 @@ function inTypePosition(node: ts.Node): boolean {
   return false;
 }
 
+/** Whether a declaration is in TypeScript's own default library (`lib.*.d.ts`), not a package's or a project's `.d.ts`. */
+function defaultLibrary(declaration: ts.Node): boolean {
+  const file = declaration.getSourceFile();
+
+  return file.isDeclarationFile && /[\\/]typescript[\\/]lib[\\/]lib\.[^\\/]*\.d\.ts$/.test(file.fileName);
+}
+
 /**
  * Whether a test's callback uses its context in any way but a direct member call the inventory reads: the context
  * parameter, the members destructured from it, and every `const` alias of them (also through a cast or a
@@ -11758,10 +11765,9 @@ function contextUseUnfollowed(
         ? (checker.getSymbolAtLocation(right)?.declarations ?? [])
         : [];
 
-      return !(
-        declarations.length > 0 &&
-        declarations.every((declaration) => declaration.getSourceFile().isDeclarationFile)
-      );
+      // Only TypeScript's own default library (`lib.*.d.ts`): a package's or a hand-written `.d.ts` may declare a class
+      // whose `Symbol.hasInstance` is anything.
+      return !(declarations.length > 0 && declarations.every((declaration) => defaultLibrary(declaration)));
     }
 
     // The context itself or a member read only as a value (`void ctx`, `typeof ctx`, `if (ctx)`, `t.name` in a
@@ -11911,16 +11917,7 @@ function assertionReadsProjectSideEffect(
     if (!ts.isPropertyAccessExpression(callee) || !CONSUMING_METHODS.has(callee.name.text)) return false;
     const declarations = checker.getSymbolAtLocation(callee.name)?.declarations ?? [];
 
-    return (
-      declarations.length > 0 &&
-      declarations.every((declaration) => {
-        const file = declaration.getSourceFile();
-
-        return (
-          file.isDeclarationFile && /[\\/]typescript[\\/]lib[\\/]lib\.[^\\/]*\.d\.ts$/.test(file.fileName)
-        );
-      })
-    );
+    return declarations.length > 0 && declarations.every((declaration) => defaultLibrary(declaration));
   };
   /**
    * Whether a closure the test itself hands on at `call` may write before an assertion reads it: the call comes before
@@ -12474,7 +12471,8 @@ function projectValueCalledThroughParameter(node: Invocation, body: ts.Node, ctx
   if (!ts.isCallExpression(node) || !fn || !isFunctionLike(fn)) return false;
   const { checker } = ctx;
   const nodes = descendants(fn);
-  const readsArguments = nodes.some(argumentsReference);
+  // Its own `arguments` (an arrow has none: one in it is an outer function's).
+  const ownArguments = readsArguments(fn);
   const mayRun = (parameter: ts.ParameterDeclaration, given: ts.Type, readable: boolean): boolean => {
     const name = parameter.name;
 
@@ -12551,7 +12549,7 @@ function projectValueCalledThroughParameter(node: Invocation, body: ts.Node, ctx
 
     // A spread hands its elements, never the list itself.
     return (
-      readsArguments ||
+      ownArguments ||
       receiving(from, to).some((parameter) =>
         mayRun(
           parameter,
@@ -12592,7 +12590,7 @@ function projectValueCalledThroughParameter(node: Invocation, body: ts.Node, ctx
 
     if (builtinValue(value, checker) || !mayBeProjectValue(value, ctx, new Set())) return false;
 
-    return readsArguments || mayRun(parameter, checker.getTypeAtLocation(value), false);
+    return ownArguments || mayRun(parameter, checker.getTypeAtLocation(value), false);
   });
 }
 
@@ -13619,7 +13617,9 @@ function storesProjectValue(
     // Escaped under another name (`const alias = holder`, `x = holder`, returned, put in a literal): what is written
     // through that is not followed.
     return (
-      (ts.isVariableDeclaration(parent) && parent.initializer === chain) ||
+      // A parameter default (`function fill(h = holder)`, `({ h = holder })`) is an alias of it too.
+      ((ts.isVariableDeclaration(parent) || ts.isParameter(parent) || ts.isBindingElement(parent)) &&
+        parent.initializer === chain) ||
       (ts.isBinaryExpression(parent) &&
         parent.right === chain &&
         parent.operatorToken.kind === ts.SyntaxKind.EqualsToken) ||
@@ -13784,7 +13784,22 @@ function calleeMayStore(
     if (!isFunctionLike(fn)) return true;
     // A local function: what it does with the parameter it gets the container in, judged the same way. A rest or
     // destructured parameter, or none (`arguments`), may do anything.
-    const index = call.arguments.indexOf(argument);
+    // Where it lands at run time, past spreads of known length (`fill(...[0, 0] as const, holder)`); after one of
+    // unknown length, which parameter gets it is not known.
+    let index: number | undefined = 0;
+
+    for (const each of call.arguments) {
+      if (each === argument) break;
+      const length = ts.isSpreadElement(each) ? knownLength(each.expression, ctx.checker) : 1;
+
+      if (length === undefined) {
+        index = undefined;
+        break;
+      }
+      index += length;
+    }
+
+    if (index === undefined) return true;
     const parameter = fn.parameters[index];
 
     if (parameter === undefined || parameter.dotDotDotToken || !ts.isIdentifier(parameter.name)) return true;
@@ -14136,6 +14151,8 @@ function argumentsReference(node: ts.Node): boolean {
 
 /** Whether a function's body reads `arguments` (also in an arrow function inside it, which shares it). */
 function readsArguments(fn: ts.Node): boolean {
+  // An arrow has no `arguments` of its own: one in it is an outer function's, not what the arrow is called with.
+  if (ts.isArrowFunction(fn)) return false;
   const body = (fn as ts.FunctionLikeDeclaration).body;
   let found = false;
   // Arrows share the function's `arguments`; a nested function, method, accessor or constructor has its own.
