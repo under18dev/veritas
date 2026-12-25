@@ -457,4 +457,34 @@ describe('output past maxOutputBytes', () => {
 
     expect(r.stderrTail).toBe(' five six seven');
   });
+
+  it('drops what is left of a cut secret environment value before redacting the secrets inside it', async () => {
+    const tailValue = 'x1 y1 password=aaaaaa1 m1 m2 m3 m4 m5 token=bbbbbb2 e1';
+    const headValue = 'alpha1 beta2 password=aaaaaa1 gamma3 delta4';
+    const previous = { tail: process.env.DB_SECRET, head: process.env.DB_PASSWORD };
+    process.env.DB_SECRET = tailValue;
+    process.env.DB_PASSWORD = headValue;
+
+    try {
+      // The head ends inside the value's first word; the tail starts with the rest of it.
+      const tail = await run(
+        `process.stderr.write(${JSON.stringify(`${'a '.repeat(498)}aa ${tailValue} later`)})`,
+      );
+      // The head ends before the value's last word.
+      const head = await run(
+        `process.stdout.write(${JSON.stringify(`${'a '.repeat(482)}${headValue} later`)})`,
+      );
+
+      for (const part of ['y1', 'm1', 'm3', 'm5', 'e1'])
+        expect.soft(tail.stderrTail ?? '', part).not.toContain(part);
+      for (const part of ['alpha1', 'beta2', 'gamma3']) expect.soft(head.stdout, part).not.toContain(part);
+    } finally {
+      for (const [name, value] of [
+        ['DB_SECRET', previous.tail],
+        ['DB_PASSWORD', previous.head],
+      ] as const)
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+    }
+  });
 });

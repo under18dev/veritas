@@ -3,7 +3,15 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
-import { createRedactor, REDACTED, redact, redactArgs, redactCutEnd, redactCutStart } from './redact.js';
+import {
+  createRedactor,
+  REDACTED,
+  redact,
+  redactArgs,
+  redactCutEnd,
+  redactCutStart,
+  withoutCutSecretValue,
+} from './redact.js';
 import { logEvent, nodeMemoryFlags, outOfMemory, relativeToRoot } from './run-context.js';
 
 export interface CommandResult {
@@ -349,9 +357,9 @@ export function runCommand(
         // Where output was cut, a secret running across the cut is dropped in part, which `redact` (matching whole
         // secrets only) would leave (see `redactCutEnd`). Whole secrets are redacted first, while the words around
         // them that some patterns need (`password:` before a value, a key block's BEGIN) are still there to drop.
-        stdout: cut.stdout ? redactAtCut(stdout, redactCutEnd) : redact(stdout),
-        stderr: cut.stderr ? redactAtCut(stderr, redactCutEnd) : redact(stderr),
-        ...(stderrTail === null ? {} : { stderrTail: redactAtCut(stderrTail, redactCutStart) }),
+        stdout: cut.stdout ? redactAtCut(stdout, 'end') : redact(stdout),
+        stderr: cut.stderr ? redactAtCut(stderr, 'end') : redact(stderr),
+        ...(stderrTail === null ? {} : { stderrTail: redactAtCut(stderrTail, 'start') }),
         durationMs: Date.now() - started,
         timedOut,
         ...result,
@@ -374,9 +382,14 @@ export function runCommand(
   });
 }
 
-/** Output cut at one edge, redacted: whole secrets first, then what is left of one at the cut, then all again. */
-function redactAtCut(text: string, atCut: (text: string) => string): string {
-  return redact(atCut(redact(text)));
+/**
+ * Output cut at its start or its end, redacted: the rest of a secret environment value the cut fell inside first, as
+ * it came; then whole secrets; then what is left of one at the cut; then all again.
+ */
+function redactAtCut(text: string, cut: 'start' | 'end'): string {
+  const atCut = cut === 'start' ? redactCutStart : redactCutEnd;
+
+  return redact(atCut(redact(withoutCutSecretValue(text, cut))));
 }
 
 /** The longest start of `text` whose UTF-8 encoding takes at most `bytes` bytes, never ending in part of a character. */

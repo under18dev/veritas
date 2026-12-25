@@ -87,14 +87,7 @@ const KEY_END = /-----END [A-Z ]*PRIVATE KEY-----/;
  * through; the result is still to be redacted as a whole.
  */
 export function redactCutEnd(text: string, env: NodeJS.ProcessEnv = process.env): string {
-  let out = text.replace(/\S+$/, '');
-
-  for (const value of secretValues(env))
-    for (let length = Math.min(value.length - 1, out.length); length > 0; length--)
-      if (out.endsWith(value.slice(0, length))) {
-        out = out.slice(0, out.length - length);
-        break;
-      }
+  let out = withoutSecretStart(text.replace(/\S+$/, ''), secretValues(env));
   const begin = [...out.matchAll(new RegExp(KEY_BEGIN.source, 'g'))].at(-1);
 
   if (begin?.index !== undefined && !KEY_END.test(out.slice(begin.index)))
@@ -135,6 +128,36 @@ export function redactCutStart(text: string, env: NodeJS.ProcessEnv = process.en
 
   // And again after the words are dropped, for a value whose end they ran into.
   return withoutSecretEnd(out, secrets);
+}
+
+/**
+ * Output cut at its start or at its end without what is left there of a secret environment value the cut fell
+ * inside. Done on the text as it came, before `redact`: redacting a token or a keyed value inside such a value (a
+ * multi-word value holding `password=…`) changes what is left of it, so it would no longer be found as its end or its
+ * start.
+ */
+export function withoutCutSecretValue(
+  text: string,
+  cut: 'start' | 'end',
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const secrets = secretValues(env);
+
+  return cut === 'start' ? withoutSecretEnd(text, secrets) : withoutSecretStart(text, secrets);
+}
+
+/** Text without the start of any of `secrets` it ends with (a value cut after the text). */
+function withoutSecretStart(text: string, secrets: string[]): string {
+  let out = text;
+
+  for (const value of secrets)
+    for (let length = Math.min(value.length - 1, out.length); length > 0; length--)
+      if (out.endsWith(value.slice(0, length))) {
+        out = out.slice(0, out.length - length);
+        break;
+      }
+
+  return out;
 }
 
 /** Text without the end of any of `secrets` it starts with (the rest of a value cut before the text). */
