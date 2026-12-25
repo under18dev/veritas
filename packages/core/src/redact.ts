@@ -143,16 +143,48 @@ export function withoutCutSecretValue(
   cut: 'start' | 'end',
   env: NodeJS.ProcessEnv = process.env,
 ): string {
+  const secrets = secretValues(env);
   let longest = 0;
 
-  for (const value of secretValues(env))
+  for (const value of secrets)
     for (let length = Math.min(value.length, text.length); length > longest; length--)
       if (cut === 'end' ? text.endsWith(value.slice(0, length)) : text.startsWith(value.slice(-length))) {
         longest = length;
         break;
       }
 
-  return cut === 'end' ? text.slice(0, text.length - longest) : text.slice(longest);
+  if (longest === 0) return text;
+  // What is removed reaches over every whole value it would cut into (`API_TOKEN` ending where `DB_SECRET`'s start
+  // crosses the cut), and on over any that reaches into in turn: a value cut in part is no longer found whole.
+  const whole = secrets.flatMap((value) => occurrences(text, value));
+  let start = cut === 'end' ? text.length - longest : 0;
+  let end = cut === 'end' ? text.length : longest;
+  let grown = true;
+
+  while (grown) {
+    grown = false;
+
+    for (const [from, to] of whole)
+      if (from < start && to > start) {
+        start = from;
+        grown = true;
+      } else if (to > end && from < end) {
+        end = to;
+        grown = true;
+      }
+  }
+
+  return `${text.slice(0, start)}${text.slice(end)}`;
+}
+
+/** Where `value` occurs in `text`, each as its start and end. */
+function occurrences(text: string, value: string): [number, number][] {
+  const found: [number, number][] = [];
+
+  for (let at = text.indexOf(value); at >= 0; at = text.indexOf(value, at + 1))
+    found.push([at, at + value.length]);
+
+  return found;
 }
 
 /** Text without the start of any of `secrets` it ends with (a value cut after the text). */

@@ -543,4 +543,61 @@ describe('output past maxOutputBytes', () => {
         else process.env[name] = value;
     }
   });
+
+  it('drops a whole secret environment value that the cut one reaches into, and on', async () => {
+    const names = ['API_TOKEN', 'DB_SECRET', 'APP_CREDENTIAL'] as const;
+    const previous = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+    const withEnv = async (env: Partial<Record<(typeof names)[number], string>>, script: string) => {
+      for (const name of names) delete process.env[name];
+      Object.assign(process.env, env);
+
+      return run(script);
+    };
+    const write = (stream: 'stdout' | 'stderr', text: string) =>
+      `process.${stream}.write(${JSON.stringify(text)})`;
+
+    try {
+      // The head ends inside DB_SECRET, whose start overlaps the end of the whole API_TOKEN before it.
+      const head = await withEnv(
+        {
+          API_TOKEN: 'customer recovery phrase password=foobar suffix',
+          DB_SECRET: 'suffix next remaining secret',
+        },
+        write(
+          'stdout',
+          `${'b '.repeat(474)}customer recovery phrase password=foobar suffix next remaining secret later`,
+        ),
+      );
+      // The tail starts inside DB_SECRET, whose end overlaps the start of the whole API_TOKEN after it.
+      const tail = await withEnv(
+        { DB_SECRET: 'alpha beta crossing', API_TOKEN: 'crossing tail words w3 w4 w5 password=foobar zend' },
+        write(
+          'stderr',
+          `${'a '.repeat(497)}alpha beta crossing tail words w3 w4 w5 password=foobar zend later`,
+        ),
+      );
+      // API_TOKEN reaches into the head's cut DB_SECRET, and APP_CREDENTIAL into API_TOKEN.
+      const chained = await withEnv(
+        {
+          APP_CREDENTIAL: 'start0 xx9 one1',
+          API_TOKEN: 'one1 two2 password=foobar three3 bridge',
+          DB_SECRET: 'bridge next remaining',
+        },
+        write(
+          'stdout',
+          `bb ${'b '.repeat(471)}start0 xx9 one1 two2 password=foobar three3 bridge next remaining later`,
+        ),
+      );
+
+      for (const part of ['customer', 'recovery', 'phrase'])
+        expect.soft(head.stdout, part).not.toContain(part);
+      for (const part of ['w5', 'zend']) expect.soft(tail.stderrTail ?? '', part).not.toContain(part);
+      for (const part of ['start0', 'xx9', 'two2', 'three3'])
+        expect.soft(chained.stdout, part).not.toContain(part);
+    } finally {
+      for (const name of names)
+        if (previous[name] === undefined) delete process.env[name];
+        else process.env[name] = previous[name];
+    }
+  });
 });
