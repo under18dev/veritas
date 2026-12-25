@@ -3796,4 +3796,38 @@ describe('test contexts and ordinary helpers', () => {
       expect.soft(byName(tests, name).suspicions, name).not.toContain('opaque_call');
     expect.soft(byName(tests, 'after a conditional skip').suspicions).toContain('opaque_call');
   });
+
+  it('takes a node:test todo as run before a teardown, and a skip as not', () => {
+    const root = tempProject({
+      'src/app.ts': 'export class App { on(handler: () => void) { handler(); } }\n',
+      'test/node-teardown.test.ts': `
+        import assert from 'node:assert';
+        import { afterEach, describe, test } from 'node:test';
+        import { App } from '../src/app';
+        let todo = false;
+        let option = false;
+        let skipped = false;
+        describe('todo first', () => {
+          afterEach(() => { new App().on(() => { todo = true; }); });
+          test.todo('first', () => {});
+          test('after a todo', () => { assert.equal(todo, true); });
+        });
+        describe('todo option first', () => {
+          afterEach(() => { new App().on(() => { option = true; }); });
+          test('first', { todo: true }, () => {});
+          test('after a todo option', () => { assert.equal(option, true); });
+        });
+        describe('skip first', () => {
+          afterEach(() => { new App().on(() => { skipped = true; }); });
+          test.skip('first', () => {});
+          test('after a skip', () => { assert.equal(skipped, true); });
+        });
+      `,
+    });
+    const { tests } = inventory(root, node.recognition);
+
+    for (const name of ['after a todo', 'after a todo option'])
+      expect.soft(byName(tests, name).suspicions, name).toContain('opaque_call');
+    expect.soft(byName(tests, 'after a skip').suspicions).not.toContain('opaque_call');
+  });
 });

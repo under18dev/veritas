@@ -109,6 +109,8 @@ interface RunnerApi {
   testContext: boolean;
   /** An option is set by any value but `false` and `undefined` (Node). */
   optionsSetUnlessFalse: boolean;
+  /** A todo test or suite still runs (Node). */
+  todoRuns: boolean;
   /** The export a default import of the runner's module stands for (`import test from 'node:test'`), if any. */
   defaultExport: string | undefined;
   beforeEach: Set<string>;
@@ -149,6 +151,7 @@ function runnerApi(recognition: TestRunnerRecognition): RunnerApi {
     testOptions: recognition.testOptions === true,
     chainedModifiersWin: recognition.chainedModifiersWin === true,
     functionTitles: recognition.functionTitles === true,
+    todoRuns: recognition.todoRuns === true,
     testContext: recognition.testContext === true,
     optionsSetUnlessFalse: recognition.optionsSetUnlessFalse === true,
     defaultExport: recognition.defaultExport,
@@ -7567,8 +7570,9 @@ const DEFERRING = new Set([
 type Registration = { name?: string; callback?: ts.Expression; modifiers: TestCaseType['modifiers'] };
 
 /**
- * Whether a test registration surely does not run: it, or a suite registered around it, is `skip` or `todo`
- * (`it.skip`, `xit`, `it.todo`, `describe.skip`), not on a condition (see `conditionalRegistration`).
+ * Whether a test registration surely does not run: it, or a suite registered around it, is `skip` (`it.skip`, `xit`,
+ * `describe.skip`), or `todo` with a runner whose todo runs nothing (`it.todo` in Vitest or Jest; Node runs a todo),
+ * not on a condition (see `conditionalRegistration`).
  */
 function surelyNotRun(test: ts.CallExpression): boolean {
   for (let current: ts.Node = test; !ts.isSourceFile(current); current = current.parent) {
@@ -7578,7 +7582,7 @@ function surelyNotRun(test: ts.CallExpression): boolean {
     if (
       found !== undefined &&
       !conditionalRegistration(current) &&
-      found.modifiers.some((modifier) => modifier === 'skip' || modifier === 'todo')
+      found.modifiers.some((modifier) => modifier === 'skip' || (modifier === 'todo' && !runner.todoRuns))
     )
       return true;
   }

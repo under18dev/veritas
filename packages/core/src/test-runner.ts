@@ -169,6 +169,11 @@ export interface TestRunnerRecognition {
    */
   readonly optionsSetUnlessFalse?: boolean;
   /**
+   * A todo test or suite still runs its body, and the hooks around it (Node reports it `# TODO`); without it a todo
+   * runs nothing, as in Vitest and Jest.
+   */
+  readonly todoRuns?: boolean;
+  /**
    * The export a default import of one of `modules` stands for (`import test from 'node:test'` is `test`); without
    * it a default import is not part of the API.
    */
