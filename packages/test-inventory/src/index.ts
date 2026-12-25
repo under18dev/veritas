@@ -11737,7 +11737,9 @@ function contextUseUnfollowed(
 
     if (ts.isCallExpression(chain.parent) && chain.parent.expression === chain) return false;
 
-    return !(chain !== use && primitiveUse(chain));
+    // The context itself or a member read only as a value (`void ctx`, `typeof ctx`, `if (ctx)`, `t.name` in a
+    // template): nothing goes anywhere.
+    return !primitiveUse(chain);
   });
 }
 
@@ -13681,8 +13683,6 @@ const COPYING_CALLS = new Set([
   'String',
   'Number',
   'Object.keys',
-  'Object.values',
-  'Object.entries',
   'structuredClone',
   'Array.isArray',
 ]);

@@ -3023,4 +3023,69 @@ describe('test contexts and ordinary helpers', () => {
     expect(byName(tests, 'compared through an alias').suspicions).toContain('opaque_call');
     expect(asserted('kept alias')).toBe(true);
   });
+
+  it('reads an expect required from the runner while checking against expect.any without looping', () => {
+    const root = tempProject({
+      'src/svc.js': 'exports.svc = { price: (n) => n + 1 };\n',
+      'test/required.test.js': `
+        const { test, expect } = require('@jest/globals');
+        const { svc } = require('../src/svc');
+        test('required expect', () => {
+          expect(svc.price).toEqual(expect.any(Function));
+          expect(svc.price(1)).toBe(2);
+        });
+      `,
+    });
+    const { tests } = inventoryTests({
+      recognition: jest.recognition,
+      root,
+      config: VeritasConfig.parse({ analysis: { testInclude: ['test/*.test.js'] } }),
+    });
+
+    expect(byName(tests, 'required expect').targetCalls.some((call) => call.asserted)).toBe(true);
+  });
+
+  it('takes a container kept by Object.values or Object.entries as escaping', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/values.test.ts': `
+        import { expect, test } from 'vitest';
+        import { svc } from '../src/svc';
+        function check(o) { expect(o.price(1)).toBe(2); }
+        const h1: any = {};
+        (Object.values({ h1 })[0] as any).svc = svc;
+        const h2: any = {};
+        (Object.entries({ h2 })[0][1] as any).svc = svc;
+        const h3: any = {};
+        Object.keys({ h3 });
+        test('Object.values', () => { check(h1.svc); });
+        test('Object.entries', () => { check(h2.svc); });
+        test('Object.keys', () => { check(h3.svc); });
+      `,
+    });
+    const { tests } = inventory(root, vitest.recognition);
+
+    for (const name of ['Object.values', 'Object.entries'])
+      expect(byName(tests, name).suspicions, name).toContain('opaque_call');
+    expect(byName(tests, 'Object.keys').suspicions).not.toContain('opaque_call');
+  });
+
+  it('takes a context only read as a value for no escape', () => {
+    const root = tempProject({
+      'src/svc.ts': SERVICE,
+      'test/void.test.ts': `
+        import { test } from 'node:test';
+        import { value } from '../src/svc';
+        function other(c: unknown) { return c; }
+        test('void context', (ctx) => { void ctx; value(1); });
+        test('typeof context', (ctx) => { if (typeof ctx === 'object' && ctx && !ctx === false) value(1); });
+        test('handed context', (ctx) => { other(ctx); value(1); });
+      `,
+    });
+    const { tests } = inventory(root, node.recognition);
+
+    for (const name of ['void context', 'typeof context'])
+      expect(byName(tests, name).suspicions, name).toContain('no_assertion');
+    expect(byName(tests, 'handed context').suspicions).not.toContain('no_assertion');
+  });
 });
