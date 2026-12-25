@@ -11076,6 +11076,9 @@ function bindingFixed(name: ts.Identifier, checker: ts.TypeChecker): boolean {
   return symbol !== undefined && !symbolWritten(symbol, name.getSourceFile(), checker);
 }
 
+/** Files whose global writes are being read right now (see `globalWrites`). */
+const computingGlobals = new WeakSet<ts.SourceFile>();
+
 /** Per file: a global (`declare global { var expect }`) is written or not in each file on its own. */
 const writtenSymbols = new WeakMap<ts.SourceFile, WeakMap<ts.Symbol, boolean>>();
 
@@ -11085,6 +11088,7 @@ function globalWrites(source: ts.SourceFile): { plain: Set<string>; global: Set<
 
   if (names === undefined) {
     const found = { plain: new Set<string>(), global: new Set<string>(), escaped: false };
+    computingGlobals.add(source);
     // The global object, also through an alias (`const g = globalThis`).
     const globalObject = (expression: ts.Expression, depth = 0): boolean => {
       const value = skipValueWrappers(expression);
@@ -11170,6 +11174,7 @@ function globalWrites(source: ts.SourceFile): { plain: Set<string>; global: Set<
           for (const each of keys) found.global.add(each);
       }
     }
+    computingGlobals.delete(source);
     names = found;
     writtenGlobals.set(source, names);
   }
@@ -11183,6 +11188,9 @@ function globalWrites(source: ts.SourceFile): { plain: Set<string>; global: Set<
  */
 function nameRebound(identifier: ts.Identifier): boolean {
   const source = identifier.getSourceFile();
+
+  // Asked while this file's writes are being read (an alias followed from inside that scan): not known yet.
+  if (computingGlobals.has(source)) return true;
   const symbol = runnerChecker?.getSymbolAtLocation(identifier);
   const names = globalWrites(source);
 
@@ -11219,6 +11227,8 @@ function globalName(identifier: ts.Identifier): boolean {
  * made from a string (see `globalWrites`). Whether it was is unknown.
  */
 function globalMaybeRebound(identifier: ts.Identifier): boolean {
+  if (computingGlobals.has(identifier.getSourceFile())) return true;
+
   return globalName(identifier) && globalWrites(identifier.getSourceFile()).escaped;
 }
 
@@ -16348,6 +16358,8 @@ function namespaceMember(declaration: ts.BindingElement, depth = 0): 'runner' | 
 
   if (!ts.isIdentifier(source) || runnerChecker === undefined) return undefined;
   const namespace = (identifier: ts.Identifier, level: number): 'package' | 'other' | undefined => {
+    // A binding of the namespace, or an alias of it, written anywhere: not known.
+    if (nameRebound(identifier)) return 'other';
     const target = runnerChecker?.getSymbolAtLocation(identifier)?.declarations?.[0];
 
     if (target && ts.isNamespaceImport(target)) {
@@ -16456,7 +16468,14 @@ function assertionBinding(identifier: ts.Identifier, depth = 0): 'runner' | 'loc
 
         // A global or an import the runner's only by its own name (`const expect = runnerExpect`): an alias of any
         // other global or package function (`const assert = setTimeout`, `const expect = spy`) is not known to assert.
-        if (target === 'unknown' || !assertionName(aliased)) unknown = true;
+        // The name it aliases written anywhere (`expect = fake`, `globalThis.expect = fake`): not known either.
+        if (
+          target === 'unknown' ||
+          !assertionName(aliased) ||
+          nameRebound(aliased) ||
+          globalMaybeRebound(aliased)
+        )
+          unknown = true;
         continue;
       }
 

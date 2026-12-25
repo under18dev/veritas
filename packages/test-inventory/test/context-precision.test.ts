@@ -2993,4 +2993,34 @@ describe('test contexts and ordinary helpers', () => {
       expect(asserted(name), name).toBe(true);
     expect(asserted('called globalThis.Function')).toBe(false);
   });
+
+  it('distrusts an alias of the global expect when the global is written', () => {
+    const fake = 'function () { return { toBe() {} }; }';
+    const declare =
+      'declare global { var expect: (v: unknown) => { toBe(x: unknown): void }; var test: (n: string, f: () => void) => void }\n';
+    const ts = (body: string) => `import { value } from '../src/svc';\n${declare}${body}`;
+    const root = tempProject({
+      'src/svc.ts': 'export const value = (n: number) => n + 1;\n',
+      'test/through-global.test.ts': ts(
+        `(globalThis as any).expect = ${fake};\nconst check = expect;\ntest('written through globalThis', () => { check(value(1)).toBe(2); });`,
+      ),
+      'test/plain-write.test.ts': ts(
+        `(expect as any) = ${fake};\nconst check = expect;\ntest('written plainly', () => { check(value(1)).toBe(2); });`,
+      ),
+      'test/compared.test.ts': ts(
+        `const assert: any = expect;\nassert(eval);\n(globalThis as any).expect = ${fake};\ntest('compared through an alias', () => { expect(value(1)).toBe(2); });`,
+      ),
+      'test/kept.test.ts': ts(
+        `const check = expect;\ntest('kept alias', () => { check(value(1)).toBe(2); });`,
+      ),
+    });
+    const { tests } = inventory(root, jest.recognition);
+    const asserted = (name: string) => byName(tests, name).targetCalls.some((call) => call.asserted);
+
+    for (const name of ['written through globalThis', 'written plainly', 'compared through an alias'])
+      expect(asserted(name), name).toBe(false);
+    // The alias is not the runner's once the global is written, so handing it eval is an escape: not known.
+    expect(byName(tests, 'compared through an alias').suspicions).toContain('opaque_call');
+    expect(asserted('kept alias')).toBe(true);
+  });
 });
