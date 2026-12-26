@@ -14,6 +14,7 @@ import {
   runProjectTests,
   STDERR_TAIL_CHARS,
   traceCollector,
+  withoutCutSecretValue,
   withRunContext,
 } from '../src/index.js';
 
@@ -346,8 +347,34 @@ describe('output past maxOutputBytes', () => {
     const env = { API_TOKEN: 'hunter2 secret value is very long here' };
 
     expect(redactCutEnd('before hunter2 secret valu', env)).toBe('before ');
-    expect(redactCutStart('cret value is very long here after', env)).toBe(' after');
-    expect(redactCutStart('alue is very long here and more words', env)).toBe(' and more words');
+    // The rest of the value goes, then the first four words of what follows.
+    expect(redactCutStart('cret value is very long here after one two three four five', env)).toBe(
+      ' four five',
+    );
+    expect(redactCutStart('alue is very long here w1 w2 w3 w4 kept', env)).toBe(' kept');
+  });
+
+  it('drops the rest of a multi-line secret environment value that a key body or an END line starts', () => {
+    const cases: [string, string, string][] = [
+      // A value with a base64 line, cut before it: the rest starts like a key body.
+      [
+        'key body',
+        'prefix\nQUJDREVGR0hJSktMTU5PUA==\nsecret phrase with spaces',
+        'fix\nQUJDREVGR0hJSktMTU5PUA==\n',
+      ],
+      // A value holding the end of a key block, cut inside the key.
+      [
+        'END line',
+        'MIIBQUJDREVGR0hJSktM\n-----END RSA PRIVATE KEY-----\nsecret phrase with spaces',
+        'IBQUJDREVGR0hJSktM\n-----END RSA PRIVATE KEY-----\n',
+      ],
+    ];
+
+    for (const [label, value, start] of cases) {
+      const tail = `${start}secret phrase with spaces\nlater output`;
+
+      expect.soft(redactCutStart(tail, { API_TOKEN: value }), label).not.toContain('secret phrase');
+    }
   });
 
   it('leaves no value at the tail whose key the cut left in the head', async () => {
@@ -396,6 +423,238 @@ describe('output past maxOutputBytes', () => {
 
       expect.soft(r.stderr, rest).toBe('a '.repeat(500));
       expect.soft(r.stderrTail ?? '', rest).not.toContain(secret);
+    }
+  });
+
+  it('redacts the rest of a private key body at the start of the tail when its end never came', async () => {
+    const lines = `${'Q'.repeat(64)}\n`.repeat(6);
+    const cases: [string, string, string][] = [
+      // The head cut falls between the BEGIN line and the body.
+      ['body', '', `${lines}`],
+      // The head cut falls inside the BEGIN line, which the tail starts with the rest of.
+      ['BEGIN line', '-----BEGIN', ` RSA PRIVATE KEY-----\n${lines}`],
+      // An indented body (a key in a YAML `key: |` block), cut inside a line.
+      ['indented body', '', `${'Q'.repeat(30)}\n${`    ${'Q'.repeat(64)}\n`.repeat(5)}`],
+    ];
+
+    for (const [label, head, rest] of cases) {
+      const before = `${'a '.repeat(500 - Math.ceil(head.length / 2))}${head}`.slice(0, 1000);
+      const r = await run(`process.stderr.write(${JSON.stringify(before + rest)})`);
+
+      expect.soft(r.stderrTail ?? '', label).not.toContain('QQQQ');
+    }
+  });
+
+  it('keeps an ordinary log line after a base64 line at the start of the tail', async () => {
+    const r = await run(
+      `process.stderr.write('a '.repeat(500) + ${JSON.stringify(`${'d0e1'.repeat(8)}\nError: something failed\n`)})`,
+    );
+
+    expect(r.stderrTail).toContain('Error: something failed');
+  });
+
+  it('keeps the later words of a tail that starts with ordinary words', async () => {
+    const r = await run("process.stderr.write('a '.repeat(500) + 'one two three four five six seven')");
+
+    expect(r.stderrTail).toBe(' five six seven');
+  });
+
+  it('drops what is left of a cut secret environment value before redacting the secrets inside it', async () => {
+    const tailValue = 'x1 y1 password=aaaaaa1 m1 m2 m3 m4 m5 token=bbbbbb2 e1';
+    const headValue = 'alpha1 beta2 password=aaaaaa1 gamma3 delta4';
+    const previous = { tail: process.env.DB_SECRET, head: process.env.DB_PASSWORD };
+    process.env.DB_SECRET = tailValue;
+    process.env.DB_PASSWORD = headValue;
+
+    try {
+      // The head ends inside the value's first word; the tail starts with the rest of it.
+      const tail = await run(
+        `process.stderr.write(${JSON.stringify(`${'a '.repeat(498)}aa ${tailValue} later`)})`,
+      );
+      // The head ends before the value's last word.
+      const head = await run(
+        `process.stdout.write(${JSON.stringify(`${'a '.repeat(482)}${headValue} later`)})`,
+      );
+
+      for (const part of ['y1', 'm1', 'm3', 'm5', 'e1'])
+        expect.soft(tail.stderrTail ?? '', part).not.toContain(part);
+      for (const part of ['alpha1', 'beta2', 'gamma3']) expect.soft(head.stdout, part).not.toContain(part);
+    } finally {
+      for (const [name, value] of [
+        ['DB_SECRET', previous.tail],
+        ['DB_PASSWORD', previous.head],
+      ] as const)
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+    }
+  });
+
+  it('redacts a whole secret environment value at the cut whose start and end overlap', async () => {
+    const value = 'a first second third fourth password=foobar fifth sixth a';
+    const previous = process.env.API_TOKEN;
+    process.env.API_TOKEN = value;
+
+    try {
+      // The head ends with the whole value; the tail starts with it.
+      const head = await run(
+        `process.stdout.write(${JSON.stringify(`bb ${'b '.repeat(470)}${value} later`)})`,
+      );
+      const tail = await run(`process.stderr.write(${JSON.stringify(`${'a '.repeat(500)}${value} later`)})`);
+
+      for (const part of ['first', 'fourth', 'fifth', 'sixth']) {
+        expect.soft(head.stdout, part).not.toContain(part);
+        expect.soft(tail.stderrTail ?? '', part).not.toContain(part);
+      }
+    } finally {
+      if (previous === undefined) delete process.env.API_TOKEN;
+      else process.env.API_TOKEN = previous;
+    }
+  });
+
+  it('drops all that is left of a cut secret environment value that holds another one', async () => {
+    const inner = 'alpha-secret-1';
+    const headValue = `w0 password=aaaaaa1 m1 m2 ${inner} tailword`;
+    const tailValue = `zz1 ${inner} m3 m4 m5 m6 m7 password=bbbbbb2 q1`;
+    const previous = {
+      API_TOKEN: process.env.API_TOKEN,
+      DB_SECRET: process.env.DB_SECRET,
+      DB_PASSWORD: process.env.DB_PASSWORD,
+    };
+    process.env.API_TOKEN = inner;
+    process.env.DB_SECRET = headValue;
+    process.env.DB_PASSWORD = tailValue;
+
+    try {
+      // The head ends right after the inner value, inside the outer one.
+      const headKept = `w0 password=aaaaaa1 m1 m2 ${inner}`;
+      const head = await run(
+        `process.stdout.write(${JSON.stringify(`${'b '.repeat((1000 - headKept.length) / 2)}${headValue} later`)})`,
+      );
+      // The tail starts with the inner value, inside the outer one.
+      const tail = await run(
+        `process.stderr.write(${JSON.stringify(`${'a '.repeat(498)}zz1 ${tailValue.slice(4)} later`)})`,
+      );
+
+      for (const part of ['w0', 'm1', 'm2', 'alpha']) expect.soft(head.stdout, part).not.toContain(part);
+      for (const part of ['m6', 'm7', 'q1', 'alpha'])
+        expect.soft(tail.stderrTail ?? '', part).not.toContain(part);
+    } finally {
+      for (const [name, value] of Object.entries(previous))
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+    }
+  });
+
+  it('drops a whole secret environment value that the cut one reaches into, and on', async () => {
+    const names = ['API_TOKEN', 'DB_SECRET', 'APP_CREDENTIAL'] as const;
+    const previous = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+    const withEnv = async (env: Partial<Record<(typeof names)[number], string>>, script: string) => {
+      for (const name of names) delete process.env[name];
+      Object.assign(process.env, env);
+
+      return run(script);
+    };
+    const write = (stream: 'stdout' | 'stderr', text: string) =>
+      `process.${stream}.write(${JSON.stringify(text)})`;
+
+    try {
+      // The head ends inside DB_SECRET, whose start overlaps the end of the whole API_TOKEN before it.
+      const head = await withEnv(
+        {
+          API_TOKEN: 'customer recovery phrase password=foobar suffix',
+          DB_SECRET: 'suffix next remaining secret',
+        },
+        write(
+          'stdout',
+          `${'b '.repeat(474)}customer recovery phrase password=foobar suffix next remaining secret later`,
+        ),
+      );
+      // The tail starts inside DB_SECRET, whose end overlaps the start of the whole API_TOKEN after it.
+      const tail = await withEnv(
+        { DB_SECRET: 'alpha beta crossing', API_TOKEN: 'crossing tail words w3 w4 w5 password=foobar zend' },
+        write(
+          'stderr',
+          `${'a '.repeat(497)}alpha beta crossing tail words w3 w4 w5 password=foobar zend later`,
+        ),
+      );
+      // API_TOKEN reaches into the head's cut DB_SECRET, and APP_CREDENTIAL into API_TOKEN.
+      const chained = await withEnv(
+        {
+          APP_CREDENTIAL: 'start0 xx9 one1',
+          API_TOKEN: 'one1 two2 password=foobar three3 bridge',
+          DB_SECRET: 'bridge next remaining',
+        },
+        write(
+          'stdout',
+          `bb ${'b '.repeat(471)}start0 xx9 one1 two2 password=foobar three3 bridge next remaining later`,
+        ),
+      );
+
+      for (const part of ['customer', 'recovery', 'phrase'])
+        expect.soft(head.stdout, part).not.toContain(part);
+      for (const part of ['w5', 'zend']) expect.soft(tail.stderrTail ?? '', part).not.toContain(part);
+      for (const part of ['start0', 'xx9', 'two2', 'three3'])
+        expect.soft(chained.stdout, part).not.toContain(part);
+    } finally {
+      for (const name of names)
+        if (previous[name] === undefined) delete process.env[name];
+        else process.env[name] = previous[name];
+    }
+  });
+
+  it('widens what is removed at a cut over whole values transitively, whatever order the values come in', () => {
+    // Listed so that one pass in this order meets APP_CREDENTIAL before API_TOKEN has moved the edge into it.
+    const env = {
+      APP_CREDENTIAL: 'start0 xx9 one1',
+      API_TOKEN: 'one1 two2 password=foobar three3 bridge',
+      DB_SECRET: 'bridge next remaining',
+    };
+
+    expect(
+      withoutCutSecretValue('keep me start0 xx9 one1 two2 password=foobar three3 bridge next', 'end', env),
+    ).toBe('keep me ');
+    expect(
+      withoutCutSecretValue('next bridge three3 password=foobar two2 one1 xx9 start0 keep', 'start', {
+        APP_CREDENTIAL: 'one1 xx9 start0',
+        API_TOKEN: 'bridge three3 password=foobar two2 one1',
+        DB_SECRET: 'remaining next bridge',
+      }),
+    ).toBe(' keep');
+  });
+
+  it('widens what is removed at a cut in time linear in the overlapping values', () => {
+    const started = performance.now();
+
+    for (const cut of ['end', 'start'] as const)
+      expect(withoutCutSecretValue('a'.repeat(1_000_000), cut, { API_TOKEN: 'aaaaaaaa' })).toBe('');
+    // Linear work takes well under a tenth of this on a slow runner; the rescanning loop took seconds at 64k.
+    expect(performance.now() - started).toBeLessThan(2000);
+  });
+
+  it('widens what is removed at a cut without a list of the occurrences, at the output cap', () => {
+    // 10 MiB of `a` holds over ten million overlapping occurrences of the value; none of them is kept.
+    const text = 'a'.repeat(10 * 1024 * 1024);
+    const heap = process.memoryUsage().heapUsed;
+    const started = performance.now();
+
+    for (const cut of ['end', 'start'] as const)
+      expect(withoutCutSecretValue(text, cut, { API_TOKEN: 'aaaaaaaa' })).toBe('');
+    expect(performance.now() - started).toBeLessThan(5000);
+    expect(process.memoryUsage().heapUsed - heap).toBeLessThan(64 * 1024 * 1024);
+  });
+
+  it('reads a key body line holding a redacted secret environment value as part of the body', async () => {
+    const previous = process.env.API_TOKEN;
+    process.env.API_TOKEN = 'ABCDEFGH';
+
+    try {
+      const body = `${'Q'.repeat(64)}\n${'ABCDEFGH'}${'R'.repeat(56)}\n${'S'.repeat(64)}\n`;
+      const r = await run(`process.stderr.write(${JSON.stringify(`${'a '.repeat(500)}${body}`)})`);
+
+      for (const part of ['QQQQ', 'RRRR', 'SSSS']) expect.soft(r.stderrTail ?? '', part).not.toContain(part);
+    } finally {
+      if (previous === undefined) delete process.env.API_TOKEN;
+      else process.env.API_TOKEN = previous;
     }
   });
 });
