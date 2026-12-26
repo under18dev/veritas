@@ -642,4 +642,19 @@ describe('output past maxOutputBytes', () => {
     expect(performance.now() - started).toBeLessThan(5000);
     expect(process.memoryUsage().heapUsed - heap).toBeLessThan(64 * 1024 * 1024);
   });
+
+  it('reads a key body line holding a redacted secret environment value as part of the body', async () => {
+    const previous = process.env.API_TOKEN;
+    process.env.API_TOKEN = 'ABCDEFGH';
+
+    try {
+      const body = `${'Q'.repeat(64)}\n${'ABCDEFGH'}${'R'.repeat(56)}\n${'S'.repeat(64)}\n`;
+      const r = await run(`process.stderr.write(${JSON.stringify(`${'a '.repeat(500)}${body}`)})`);
+
+      for (const part of ['QQQQ', 'RRRR', 'SSSS']) expect.soft(r.stderrTail ?? '', part).not.toContain(part);
+    } finally {
+      if (previous === undefined) delete process.env.API_TOKEN;
+      else process.env.API_TOKEN = previous;
+    }
+  });
 });

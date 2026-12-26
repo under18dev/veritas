@@ -40,11 +40,14 @@ const SECRET_ENV = /(TOKEN|SECRET|PASSWORD|API_KEY|PRIVATE_KEY|CREDENTIAL)/i;
 
 export const REDACTED = '[REDACTED]';
 
+/** The fewest characters a secret environment value has to be taken for one. */
+const SECRET_VALUE_MIN_LENGTH = 8;
+
 function secretValues(env: NodeJS.ProcessEnv): string[] {
   const values: string[] = [];
 
   for (const [name, value] of Object.entries(env)) {
-    if (value && value.length >= 8 && SECRET_ENV.test(name)) values.push(value);
+    if (value && value.length >= SECRET_VALUE_MIN_LENGTH && SECRET_ENV.test(name)) values.push(value);
   }
 
   return values;
@@ -237,11 +240,24 @@ function withoutSecretEnd(text: string, secrets: string[]): string {
 
 /**
  * A line of a PEM block between its BEGIN and END lines: base64, one of its headers (`Proc-Type: 4,ENCRYPTED`,
- * `DEK-Info: …`) or blank, indented or not (a key in a YAML `key: |` block).
+ * `DEK-Info: …`) or blank, indented or not (a key in a YAML `key: |` block). Base64 may hold markers: a secret
+ * environment value inside a body line is already redacted when the line is read here (`[REDACTED]RRRR…`).
  */
-const KEY_BODY_LINE = /^\s*(?:[A-Za-z0-9+/=]*|(?:Proc-Type|DEK-Info): .*)\r?$/;
-/** A base64 line long enough to be part of a key body rather than a word, indented or not. */
-const KEY_BASE64_LINE = /^\s*[A-Za-z0-9+/=]{16,}\r?$/;
+const KEY_BODY_LINE = /^\s*(?:(?:[A-Za-z0-9+/=]|\[REDACTED\])*|(?:Proc-Type|DEK-Info): .*)\r?$/;
+/** A base64 line, markers allowed, as `KEY_BODY_LINE` takes one. */
+const KEY_BASE64_TEXT = /^\s*((?:[A-Za-z0-9+/=]|\[REDACTED\])+)\r?$/;
+
+/** Whether a line is base64 long enough (16 characters or more) to be part of a key body rather than a word. */
+function keyBase64Line(line: string): boolean {
+  const base64 = KEY_BASE64_TEXT.exec(line)?.[1];
+
+  if (base64 === undefined) return false;
+  const markers = base64.split(REDACTED).length - 1;
+
+  // A marker counts for the fewest characters the value it stands for had, so the line counts whenever the line as it
+  // came would have.
+  return base64.length - markers * (REDACTED.length - SECRET_VALUE_MIN_LENGTH) >= 16;
+}
 
 /**
  * The length, in characters, of the start of text cut inside a private key block that is the rest of its body: the
@@ -255,7 +271,7 @@ function keyBodyLength(text: string): number {
   while (count < lines.length && KEY_BODY_LINE.test(lines[count] as string)) count++;
   const run = lines.slice(0, count);
 
-  if (!run.some((line) => KEY_BASE64_LINE.test(line))) return 0;
+  if (!run.some(keyBase64Line)) return 0;
 
   return run.join('\n').length;
 }
